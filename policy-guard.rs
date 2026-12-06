@@ -1,0 +1,615 @@
+#!/usr/bin/env rust-script
+//! Policy guardrail wrapper around the Lean 4 formal verifier (`policy-guard-lean`).
+//!
+//! Collects deterministic facts from a target repository (`betterleaks` secret scan,
+//! `git diff` sanitization & test-file checks) combined with explicit CLI flags,
+//! delegates policy evaluation to the compiled Lean 4 binary, and emits JSON
+//! including execution latency.
+//!
+//! ```cargo
+//! [package]
+//! edition = "2024"
+//! ```
+
+#![forbid(unsafe_code)]
+#![deny(warnings)]
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+#[derive(Default, Debug, Clone)]
+struct CliConfig {
+    action: Option<String>,
+    repo: Option<PathBuf>,
+    lean_bin: Option<PathBuf>,
+    repo_is_public: bool,
+    betterleaks_passed_flag: bool,
+    sanitized_passed_flag: bool,
+    author_anonymous: bool,
+    tests_passed: bool,
+    test_files_changed_flag: bool,
+    expectations_intact: bool,
+    human_approved: bool,
+    help: bool,
+}
+
+#[derive(Default, Debug, Clone)]
+struct CollectedFacts {
+    repo_is_public: bool,
+    betterleaks_passed: bool,
+    sanitized_passed: bool,
+    author_anonymous: bool,
+    tests_passed: bool,
+    test_files_changed: bool,
+    expectations_intact: bool,
+    human_approved: bool,
+    notes: Vec<String>,
+}
+
+fn print_usage() {
+    println!(
+        "\
+Usage: policy-guard --action <name> [options]
+
+Actions:
+  commitPush, forcePush, historyRewrite, deploy, externalPublish,
+  destructiveDelete, secretExport, paidAction, mcpAdd, mcpReduce, readOnly
+
+Options:
+  --action <name>          Action to evaluate (required)
+  --repo <path>            Repository path for deterministic scans
+  --lean-bin <path>        Override path to policy-guard-lean binary
+  --public                 Mark target repository as public
+  --betterleaks-passed     Assert secret scan passed
+  --sanitized-passed       Assert sanitization scan passed
+  --author-anonymous       Assert git author/committer is anonymized
+  --tests-passed           Assert test suite passed
+  --test-files-changed     Assert test files were modified
+  --expectations-intact    Assert test expectations/assertions were not weakened
+  --human-approved         Assert explicit human approval is present
+  -h, --help               Show this help message"
+    );
+}
+
+fn parse_args<I>(args: I) -> Result<CliConfig, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut cfg = CliConfig::default();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                cfg.help = true;
+                return Ok(cfg);
+            }
+            "--action" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --action".to_string())?;
+                cfg.action = Some(val);
+            }
+            "--repo" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --repo".to_string())?;
+                cfg.repo = Some(PathBuf::from(val));
+            }
+            "--lean-bin" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --lean-bin".to_string())?;
+                cfg.lean_bin = Some(PathBuf::from(val));
+            }
+            "--public" => cfg.repo_is_public = true,
+            "--betterleaks-passed" => cfg.betterleaks_passed_flag = true,
+            "--sanitized-passed" => cfg.sanitized_passed_flag = true,
+            "--author-anonymous" => cfg.author_anonymous = true,
+            "--tests-passed" => cfg.tests_passed = true,
+            "--test-files-changed" => cfg.test_files_changed_flag = true,
+            "--expectations-intact" => cfg.expectations_intact = true,
+            "--human-approved" => cfg.human_approved = true,
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(cfg)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn find_in_path(bin_name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = override_path {
+        if p.is_file() {
+            return Ok(p.clone());
+        }
+        return Err(format!("--lean-bin path does not exist: {}", p.display()));
+    }
+
+    if let Ok(env_p) = env::var("POLICY_GUARD_LEAN_BIN")
+        && !env_p.is_empty()
+    {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+
+    if let Ok(cwd) = env::current_dir() {
+        let local = cwd.join(".lake/build/bin/policy-guard-lean");
+        if local.is_file() {
+            return Ok(local);
+        }
+    }
+
+    if let Some(home) = home_dir() {
+        let workspace_bin = home.join(
+            "document/deepseek-harness/default-workspace/policy-guard/.lake/build/bin/policy-guard-lean",
+        );
+        if workspace_bin.is_file() {
+            return Ok(workspace_bin);
+        }
+    }
+
+    if let Some(in_path) = find_in_path("policy-guard-lean") {
+        return Ok(in_path);
+    }
+
+    Err(
+        "could not locate policy-guard-lean; build with `lake build` or set POLICY_GUARD_LEAN_BIN"
+            .to_string(),
+    )
+}
+
+fn resolve_betterleaks_bin() -> Option<PathBuf> {
+    if let Some(in_path) = find_in_path("betterleaks") {
+        return Some(in_path);
+    }
+    if let Some(home) = home_dir() {
+        let mise_bin = home.join(".local/share/mise/installs/go/1.26.11/bin/betterleaks");
+        if mise_bin.is_file() {
+            return Some(mise_bin);
+        }
+        let local_bin = home.join(".local/bin/betterleaks");
+        if local_bin.is_file() {
+            return Some(local_bin);
+        }
+    }
+    None
+}
+
+fn run_betterleaks(repo: &Path, notes: &mut Vec<String>) -> bool {
+    let Some(bin) = resolve_betterleaks_bin() else {
+        notes.push("betterleaks binary not found".to_string());
+        return false;
+    };
+
+    match Command::new(&bin)
+        .arg("dir")
+        .arg("--no-banner")
+        .arg("--log-level")
+        .arg("error")
+        .arg("--exit-code")
+        .arg("1")
+        .arg(repo)
+        .output()
+    {
+        Ok(out) => {
+            if out.status.success() {
+                true
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    notes.push("betterleaks detected potential secret(s)".to_string());
+                } else {
+                    notes.push(format!("betterleaks failed: {stderr}"));
+                }
+                false
+            }
+        }
+        Err(err) => {
+            notes.push(format!("failed to execute betterleaks: {err}"));
+            false
+        }
+    }
+}
+
+fn build_forbidden_patterns() -> Vec<(String, String)> {
+    let mut patterns: Vec<(String, String)> = Vec::new();
+
+    let mut users: Vec<String> = Vec::new();
+    for var in ["USER", "LOGNAME", "USERNAME"] {
+        if let Ok(val) = env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !users.iter().any(|u| u == trimmed) {
+                users.push(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(home) = home_dir()
+        && let Some(name) = home.file_name().and_then(|s| s.to_str())
+        && !name.is_empty()
+        && !users.iter().any(|u| u == name)
+    {
+        users.push(name.to_string());
+    }
+
+    for u in users {
+        patterns.push((format!("/home/{u}"), "home_user_path".to_string()));
+    }
+
+    let model_dash = ["SM", "-", "S948", "Q"].concat();
+    let model_under = ["SM", "_", "S948", "Q"].concat();
+    patterns.push((model_dash, "device_model".to_string()));
+    patterns.push((model_under, "device_model".to_string()));
+
+    if let Ok(extra) = env::var("POLICY_GUARD_DEVICE_MODELS") {
+        for raw in extra.split(',') {
+            let pat = raw.trim();
+            if !pat.is_empty() {
+                patterns.push((pat.to_string(), "device_model".to_string()));
+            }
+        }
+    }
+
+    patterns
+}
+
+fn is_test_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    for component in lower.split(['/', '\\']) {
+        if component == "test"
+            || component == "tests"
+            || component == "__tests__"
+            || component == "spec"
+            || component == "specs"
+        {
+            return true;
+        }
+    }
+    let file_name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    file_name.starts_with("test_")
+        || file_name.starts_with("tests_")
+        || file_name.contains("_test.")
+        || file_name.contains("_tests.")
+        || file_name.contains(".test.")
+        || file_name.contains(".tests.")
+        || file_name.contains(".spec.")
+        || file_name.contains("_spec.")
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))
+}
+
+fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
+    let inside = match run_git(repo, &["rev-parse", "--is-inside-work-tree"]) {
+        Ok(out) => out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true",
+        Err(err) => {
+            notes.push(err);
+            return (false, false);
+        }
+    };
+
+    if !inside {
+        notes.push(format!("{} is not a git work tree", repo.display()));
+        return (false, false);
+    }
+
+    let has_head = match run_git(repo, &["rev-parse", "--verify", "HEAD"]) {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
+    };
+
+    let mut changed_files: Vec<String> = Vec::new();
+    let diff_name_args: &[&str] = if has_head {
+        &["diff", "--name-only", "HEAD"]
+    } else {
+        &["diff", "--cached", "--name-only"]
+    };
+    match run_git(repo, diff_name_args) {
+        Ok(out) if out.status.success() => {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    changed_files.push(t.to_string());
+                }
+            }
+        }
+        Ok(out) => {
+            notes.push(format!(
+                "git diff --name-only failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+            return (false, false);
+        }
+        Err(err) => {
+            notes.push(err);
+            return (false, false);
+        }
+    }
+
+    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard"])
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let t = line.trim();
+            if !t.is_empty() && !changed_files.iter().any(|f| f == t) {
+                changed_files.push(t.to_string());
+            }
+        }
+    }
+
+    let test_files_changed = changed_files.iter().any(|p| is_test_path(p));
+
+    let mut scan_corpus = String::new();
+    let diff_args: &[&str] = if has_head {
+        &["diff", "--no-color", "HEAD"]
+    } else {
+        &["diff", "--no-color", "--cached"]
+    };
+    match run_git(repo, diff_args) {
+        Ok(out) if out.status.success() => {
+            scan_corpus.push_str(&String::from_utf8_lossy(&out.stdout));
+        }
+        Ok(out) => {
+            notes.push(format!(
+                "git diff failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+            return (false, test_files_changed);
+        }
+        Err(err) => {
+            notes.push(err);
+            return (false, test_files_changed);
+        }
+    }
+
+    if !has_head
+        && let Ok(out) = run_git(repo, &["diff", "--no-color"])
+        && out.status.success()
+    {
+        scan_corpus.push('\n');
+        scan_corpus.push_str(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard"])
+        && out.status.success()
+    {
+        for rel in String::from_utf8_lossy(&out.stdout).lines() {
+            let rel = rel.trim();
+            if rel.is_empty() {
+                continue;
+            }
+            let full = repo.join(rel);
+            if let Ok(meta) = fs::metadata(&full)
+                && meta.is_file()
+                && meta.len() <= 1_048_576
+                && let Ok(bytes) = fs::read(&full)
+                && !bytes.contains(&0)
+            {
+                scan_corpus.push('\n');
+                scan_corpus.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+
+    let patterns = build_forbidden_patterns();
+    let mut clean = true;
+    for (pat, kind) in &patterns {
+        if scan_corpus.contains(pat.as_str()) {
+            notes.push(format!("sanitization hit ({kind}) in git diff/untracked files"));
+            clean = false;
+        }
+    }
+
+    (clean, test_files_changed)
+}
+
+fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let idx = json.find(&needle)? + needle.len();
+    let rest = json[idx..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_json_string_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let needle = format!("\"{key}\":[");
+    let idx = json.find(&needle)? + needle.len();
+    let rest = &json[idx..];
+    let end = rest.find(']')?;
+    let inside = rest[..end].trim();
+    if inside.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    for part in inside.split(',') {
+        let trimmed = part.trim();
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(trimmed);
+        items.push(unquoted.to_string());
+    }
+    Some(items)
+}
+
+fn run() -> Result<i32, String> {
+    let start = Instant::now();
+    let cfg = parse_args(env::args().skip(1))?;
+    if cfg.help {
+        print_usage();
+        return Ok(0);
+    }
+
+    let action = cfg
+        .action
+        .as_deref()
+        .ok_or_else(|| "--action <name> is required (use --help for usage)".to_string())?;
+    let lean_bin = resolve_lean_bin(cfg.lean_bin.as_ref())?;
+
+    let mut facts = CollectedFacts {
+        repo_is_public: cfg.repo_is_public,
+        betterleaks_passed: cfg.betterleaks_passed_flag,
+        sanitized_passed: cfg.sanitized_passed_flag,
+        author_anonymous: cfg.author_anonymous,
+        tests_passed: cfg.tests_passed,
+        test_files_changed: cfg.test_files_changed_flag,
+        expectations_intact: cfg.expectations_intact,
+        human_approved: cfg.human_approved,
+        notes: Vec::new(),
+    };
+
+    if let Some(repo) = cfg.repo.as_ref() {
+        if !repo.is_dir() {
+            return Err(format!("--repo path is not a directory: {}", repo.display()));
+        }
+        if !cfg.betterleaks_passed_flag {
+            facts.betterleaks_passed = run_betterleaks(repo, &mut facts.notes);
+        }
+        let (git_sanitized, git_test_changed) = scan_git_repo(repo, &mut facts.notes);
+        if !cfg.sanitized_passed_flag {
+            facts.sanitized_passed = git_sanitized;
+        }
+        if git_test_changed {
+            facts.test_files_changed = true;
+        }
+    }
+
+    let mut cmd = Command::new(&lean_bin);
+    cmd.arg("--action").arg(action);
+    if facts.repo_is_public {
+        cmd.arg("--public");
+    }
+    if facts.betterleaks_passed {
+        cmd.arg("--betterleaks-passed");
+    }
+    if facts.sanitized_passed {
+        cmd.arg("--sanitized-passed");
+    }
+    if facts.author_anonymous {
+        cmd.arg("--author-anonymous");
+    }
+    if facts.tests_passed {
+        cmd.arg("--tests-passed");
+    }
+    if facts.test_files_changed {
+        cmd.arg("--test-files-changed");
+    }
+    if facts.expectations_intact {
+        cmd.arg("--expectations-intact");
+    }
+    if facts.human_approved {
+        cmd.arg("--human-approved");
+    }
+
+    let lean_start = Instant::now();
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke {}: {e}", lean_bin.display()))?;
+    let lean_latency_ms = lean_start.elapsed().as_secs_f64() * 1000.0;
+
+    let code = output.status.code().unwrap_or(2);
+    if code != 0 && code != 1 {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "policy-guard-lean exited with code {code}: {}",
+            stderr.trim()
+        ));
+    }
+
+    let lean_stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let is_allowed = extract_json_bool(&lean_stdout, "allowed")
+        .ok_or_else(|| format!("unexpected JSON from policy-guard-lean: {lean_stdout}"))?;
+    let missing_facts = extract_json_string_array(&lean_stdout, "missing_facts")
+        .ok_or_else(|| format!("unexpected missing_facts from policy-guard-lean: {lean_stdout}"))?;
+
+    let total_latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let missing_json = missing_facts
+        .iter()
+        .map(|s| format!("\"{}\"", escape_json(s)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let notes_json = facts
+        .notes
+        .iter()
+        .map(|s| format!("\"{}\"", escape_json(s)))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    println!(
+        "{{\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{}}},\"notes\":[{}]}}",
+        is_allowed,
+        missing_json,
+        escape_json(action),
+        total_latency_ms,
+        lean_latency_ms,
+        facts.repo_is_public,
+        facts.betterleaks_passed,
+        facts.sanitized_passed,
+        facts.author_anonymous,
+        facts.tests_passed,
+        facts.test_files_changed,
+        facts.expectations_intact,
+        facts.human_approved,
+        notes_json
+    );
+
+    Ok(if is_allowed { 0 } else { 1 })
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(1) => ExitCode::from(1),
+        Ok(code) => ExitCode::from(code as u8),
+        Err(err) => {
+            eprintln!("policy-guard error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}

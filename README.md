@@ -1,0 +1,41 @@
+# policy-guard
+
+Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper (pure Lean 4 std, zero Mathlib, zero external Rust crates).
+
+## Files
+
+- `PolicyGuard.lean`: `Action`, `Facts`, `missingFacts`, `allowed`, and 7 formal safety theorems.
+- `CheckAxioms.lean`: runs `#print axioms` on all 7 theorems to verify zero `sorryAx` and zero custom axioms.
+- `Main.lean` + `lakefile.toml`: compiles native binary `.lake/build/bin/policy-guard-lean`.
+- `policy-guard.rs`: `rust-script` wrapper (edition 2024, `#![forbid(unsafe_code)]`, `#![deny(warnings)]`, std-only), symlinked at `~/.local/bin/policy-guard`.
+
+## Build & Formal Verification
+
+```bash
+cd ~/document/deepseek-harness/default-workspace/policy-guard
+~/.elan/bin/lake build --wfail
+~/.elan/bin/lake env lean CheckAxioms.lean
+```
+
+Expected `#print axioms` output uses standard Lean axioms only (`[propext]`) with no `sorryAx` or custom axioms.
+
+## Usage
+
+```bash
+# Allowed private commitPush
+policy-guard --action commitPush --repo ~/path/to/private-repo
+
+# Denied public commitPush missing hygiene flags
+policy-guard --action commitPush --public --repo ~/path/to/repo
+
+# Denied forcePush without --human-approved
+policy-guard --action forcePush
+
+# Denied commitPush with changed test files but missing --expectations-intact
+policy-guard --action commitPush --test-files-changed
+```
+
+Exit codes:
+- `0`: allowed
+- `1`: denied (`missing_facts` listed in JSON output)
+- `2`: invocation or configuration error

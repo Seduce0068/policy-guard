@@ -1,0 +1,10 @@
+name = "policy-guard"
+version = "0.1.0"
+defaultTargets = ["PolicyGuard", "policy-guard-lean"]
+
+[[lean_lib]]
+name = "PolicyGuard"
+
+[[lean_exe]]
+name = "policy-guard-lean"
+root = "Main"

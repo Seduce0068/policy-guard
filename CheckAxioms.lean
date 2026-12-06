@@ -1,0 +1,9 @@
+import PolicyGuard
+
+#print axioms PolicyGuard.allowed_iff_no_missing
+#print axioms PolicyGuard.forcePush_requires_human
+#print axioms PolicyGuard.secretExport_requires_human
+#print axioms PolicyGuard.paidAction_requires_human
+#print axioms PolicyGuard.destructiveDelete_requires_human
+#print axioms PolicyGuard.public_commitPush_requires_hygiene
+#print axioms PolicyGuard.test_change_requires_expectations_intact
