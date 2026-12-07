@@ -8,6 +8,7 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper (pure Le
 - `CheckAxioms.lean`: runs `#print axioms` on all 7 theorems to verify zero `sorryAx` and zero custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary `.lake/build/bin/policy-guard-lean`.
 - `policy-guard.rs`: `rust-script` wrapper (edition 2024, `#![forbid(unsafe_code)]`, `#![deny(warnings)]`, std-only), symlinked at `~/.local/bin/policy-guard`.
+- `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary compiled to `~/.local/bin/agy-policy-hook` and wired via `~/.gemini/config/hooks.json` (gates `forcePush`, `historyRewrite`, non-`/tmp` `destructiveDelete`, `externalPublish`, staged secrets on `git commit` via `betterleaks`, and added local home path leaks on public `git push`).
 
 ## Build & Formal Verification
 
