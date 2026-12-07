@@ -1,14 +1,28 @@
 # policy-guard
 
-Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper (pure Lean 4 std, zero Mathlib, zero external Rust crates).
+Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
+(pure Lean 4 std, zero Mathlib, zero external Rust crates).
 
 ## Files
 
-- `PolicyGuard.lean`: `Action`, `Facts`, `missingFacts`, `allowed`, and 7 formal safety theorems.
-- `CheckAxioms.lean`: runs `#print axioms` on all 7 theorems to verify zero `sorryAx` and zero custom axioms.
-- `Main.lean` + `lakefile.toml`: compiles native binary `.lake/build/bin/policy-guard-lean`.
-- `policy-guard.rs`: `rust-script` wrapper (edition 2024, `#![forbid(unsafe_code)]`, `#![deny(warnings)]`, std-only), symlinked at `~/.local/bin/policy-guard`.
-- `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary compiled to `~/.local/bin/agy-policy-hook` and wired via `~/.gemini/config/hooks.json` (gates `forcePush`, `historyRewrite`, non-`/tmp` `destructiveDelete`, `externalPublish`, staged secrets on `git commit` via `betterleaks`, and added local home path leaks on public `git push`).
+- `PolicyGuard.lean`: `Action`, `Facts`, `missingFacts`, `allowed`, and 7 formal
+  safety theorems.
+- `CheckAxioms.lean`: runs `#print axioms` on all 7 theorems to verify zero
+  `sorryAx` and zero custom axioms.
+- `Main.lean` + `lakefile.toml`: compiles native binary
+  `.lake/build/bin/policy-guard-lean`.
+- `policy-guard.rs`: `rust-script` wrapper (edition 2024,
+  `#![forbid(unsafe_code)]`, `#![deny(warnings)]`, std-only), symlinked at
+  `~/.local/bin/policy-guard`. For git repos it scans git history,
+  staged/unstaged diffs, and non-ignored untracked files honoring
+  `.betterleaks.toml` / `.gitleaks.toml` and `.betterleaksignore` (falling back
+  to `betterleaks dir` for non-git directories).
+- `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary
+  compiled to `~/.local/bin/agy-policy-hook` and wired via
+  `~/.gemini/config/hooks.json` (gates `forcePush`, `historyRewrite`,
+  non-`/tmp` `destructiveDelete`, `externalPublish`, staged secrets on
+  `git commit` via `betterleaks`, and added local home path leaks on public
+  `git push`).
 
 ## Build & Formal Verification
 
@@ -18,7 +32,8 @@ cd ~/document/deepseek-harness/default-workspace/policy-guard
 ~/.elan/bin/lake env lean CheckAxioms.lean
 ```
 
-Expected `#print axioms` output uses standard Lean axioms only (`[propext]`) with no `sorryAx` or custom axioms.
+Expected `#print axioms` output uses standard Lean axioms only (`[propext]`)
+with no `sorryAx` or custom axioms.
 
 ## Usage
 
@@ -37,6 +52,7 @@ policy-guard --action commitPush --test-files-changed
 ```
 
 Exit codes:
+
 - `0`: allowed
 - `1`: denied (`missing_facts` listed in JSON output)
 - `2`: invocation or configuration error

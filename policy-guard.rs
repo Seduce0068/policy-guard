@@ -15,7 +15,9 @@
 #![deny(warnings)]
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -193,40 +195,202 @@ fn resolve_betterleaks_bin() -> Option<PathBuf> {
     None
 }
 
+fn resolve_betterleaks_config(repo: &Path) -> Option<PathBuf> {
+    for name in [".betterleaks.toml", ".gitleaks.toml"] {
+        let candidate = repo.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn run_bl_cmd(
+    bin: &Path,
+    repo: &Path,
+    cfg: Option<&Path>,
+    mode_args: &[&str],
+    targets: &[&OsStr],
+    label: &str,
+    notes: &mut Vec<String>,
+) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(repo)
+        .args(mode_args)
+        .args(["--no-banner", "--log-level", "error", "--exit-code", "1"]);
+    if let Some(cfg_path) = cfg {
+        cmd.arg("--config").arg(cfg_path);
+    }
+    cmd.arg("-i").arg(repo).args(targets);
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let code = out.status.code().unwrap_or(2);
+            if stderr.is_empty() && code == 1 {
+                notes.push(format!("betterleaks ({label}) detected potential secret(s)"));
+            } else if stderr.is_empty() {
+                notes.push(format!("betterleaks ({label}) failed with exit code {code}"));
+            } else {
+                notes.push(format!("betterleaks ({label}) failed: {stderr}"));
+            }
+            false
+        }
+        Err(err) => {
+            notes.push(format!("failed to execute betterleaks ({label}): {err}"));
+            false
+        }
+    }
+}
+
+fn git_diff_has_changes(
+    repo: &Path,
+    args: &[&str],
+    label: &str,
+    notes: &mut Vec<String>,
+) -> Result<bool, ()> {
+    match run_git(repo, args) {
+        Ok(out) => match out.status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            other => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                notes.push(format!(
+                    "git {label} failed (code {:?}): {stderr}",
+                    other
+                ));
+                Err(())
+            }
+        },
+        Err(err) => {
+            notes.push(err);
+            Err(())
+        }
+    }
+}
+
+fn collect_untracked_files(repo: &Path, notes: &mut Vec<String>) -> Option<Vec<PathBuf>> {
+    let out = match run_git(repo, &["ls-files", "--others", "--exclude-standard", "-z"]) {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            notes.push(format!(
+                "git ls-files untracked failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ));
+            return None;
+        }
+        Err(err) => {
+            notes.push(err);
+            return None;
+        }
+    };
+
+    let mut files = Vec::new();
+    for raw in out.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let rel = Path::new(OsStr::from_bytes(raw));
+        let full = repo.join(rel);
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) {
+            files.push(Path::new(".").join(rel));
+        }
+    }
+    Some(files)
+}
+
 fn run_betterleaks(repo: &Path, notes: &mut Vec<String>) -> bool {
     let Some(bin) = resolve_betterleaks_bin() else {
         notes.push("betterleaks binary not found".to_string());
         return false;
     };
+    let cfg = resolve_betterleaks_config(repo);
 
-    match Command::new(&bin)
-        .arg("dir")
-        .arg("--no-banner")
-        .arg("--log-level")
-        .arg("error")
-        .arg("--exit-code")
-        .arg("1")
-        .arg(repo)
-        .output()
+    let is_git_repo = run_git(repo, &["rev-parse", "--is-inside-work-tree"])
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
+
+    if !is_git_repo {
+        return run_bl_cmd(
+            &bin,
+            repo,
+            cfg.as_deref(),
+            &["dir"],
+            &[OsStr::new(".")],
+            "dir",
+            notes,
+        );
+    }
+
+    let has_head = run_git(repo, &["rev-parse", "--verify", "HEAD"])
+        .is_ok_and(|o| o.status.success());
+    if has_head
+        && !run_bl_cmd(
+            &bin,
+            repo,
+            cfg.as_deref(),
+            &["git"],
+            &[OsStr::new(".")],
+            "git-history",
+            notes,
+        )
     {
-        Ok(out) => {
-            if out.status.success() {
-                true
-            } else {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                if stderr.is_empty() {
-                    notes.push("betterleaks detected potential secret(s)".to_string());
-                } else {
-                    notes.push(format!("betterleaks failed: {stderr}"));
-                }
-                false
-            }
-        }
-        Err(err) => {
-            notes.push(format!("failed to execute betterleaks: {err}"));
-            false
+        return false;
+    }
+
+    let Ok(staged_changed) = git_diff_has_changes(repo, &["diff", "--cached", "--quiet"], "diff --cached", notes) else {
+        return false;
+    };
+    if staged_changed
+        && !run_bl_cmd(
+            &bin,
+            repo,
+            cfg.as_deref(),
+            &["git", "--staged", "--pre-commit"],
+            &[OsStr::new(".")],
+            "git-staged",
+            notes,
+        )
+    {
+        return false;
+    }
+
+    let Ok(unstaged_changed) = git_diff_has_changes(repo, &["diff", "--quiet"], "diff", notes) else {
+        return false;
+    };
+    if unstaged_changed
+        && !run_bl_cmd(
+            &bin,
+            repo,
+            cfg.as_deref(),
+            &["git", "--pre-commit"],
+            &[OsStr::new(".")],
+            "git-unstaged",
+            notes,
+        )
+    {
+        return false;
+    }
+
+    let Some(untracked) = collect_untracked_files(repo, notes) else {
+        return false;
+    };
+    for chunk in untracked.chunks(64) {
+        let targets: Vec<&OsStr> = chunk.iter().map(|p| p.as_os_str()).collect();
+        if !run_bl_cmd(
+            &bin,
+            repo,
+            cfg.as_deref(),
+            &["dir"],
+            &targets,
+            "git-untracked",
+            notes,
+        ) {
+            return false;
         }
     }
+
+    true
 }
 
 fn build_forbidden_patterns() -> Vec<(String, String)> {
@@ -611,5 +775,61 @@ fn main() -> ExitCode {
             eprintln!("policy-guard error: {err}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("pg-unit-{label}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_betterleaks_config_priority() {
+        let dir = make_temp_dir("cfg");
+        assert_eq!(resolve_betterleaks_config(&dir), None);
+
+        let gitleaks = dir.join(".gitleaks.toml");
+        fs::write(&gitleaks, "title = \"g\"\n").unwrap();
+        assert_eq!(resolve_betterleaks_config(&dir), Some(gitleaks));
+
+        let betterleaks = dir.join(".betterleaks.toml");
+        fs::write(&betterleaks, "title = \"b\"\n").unwrap();
+        assert_eq!(resolve_betterleaks_config(&dir), Some(betterleaks));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_cli_args_and_errors() {
+        let cfg = parse_args(["--action", "commitPush", "--public", "--author-anonymous"].map(String::from))
+            .unwrap();
+        assert_eq!(cfg.action.as_deref(), Some("commitPush"));
+        assert!(cfg.repo_is_public);
+        assert!(cfg.author_anonymous);
+
+        let help_cfg = parse_args(["--help"].map(String::from)).unwrap();
+        assert!(help_cfg.help);
+
+        assert!(parse_args(["--unknown"].map(String::from)).is_err());
+        assert!(parse_args(["--action"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn detects_test_paths_accurately() {
+        assert!(is_test_path("tests/integration.rs"));
+        assert!(is_test_path("src/foo_test.rs"));
+        assert!(is_test_path("pkg/spec/handler.spec.ts"));
+        assert!(!is_test_path("src/main.rs"));
+        assert!(!is_test_path("docs/testing-guide.md"));
     }
 }
