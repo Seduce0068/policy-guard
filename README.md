@@ -64,3 +64,6 @@ When syncing formal models or harness checks with product code changes:
 - Classify sync status strictly as `in sync`, `updated`, `bug`, or `blocked`.
 - Never weaken invariants/properties to make failing code pass.
 - On `bug`, reproduce with a minimal test as evidence without committing temporary test files to product code.
+- Keep `CheckAxioms.lean` (`#print axioms`) mandatory in verification so `sorryAx` or custom axioms cannot slip in.
+- Enforce 4-phase separation (`derivation` → `preparation` → `fixing` → `final check`): never self-certify fixes inside the fixing phase or invent ad-hoc gates unrelated to the invariant.
+- Separate read-only inspection from harmful side-effect stops (`externalPublish`, `destructiveDelete`, secret exfiltration), and require provenance checks when persisting external content into memory or policy state.
