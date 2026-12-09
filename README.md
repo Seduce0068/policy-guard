@@ -56,3 +56,11 @@ Exit codes:
 - `0`: allowed
 - `1`: denied (`missing_facts` listed in JSON output)
 - `2`: invocation or configuration error
+
+## Formal Verification Maintenance Rules
+
+When syncing formal models or harness checks with product code changes:
+
+- Classify sync status strictly as `in sync`, `updated`, `bug`, or `blocked`.
+- Never weaken invariants/properties to make failing code pass.
+- On `bug`, reproduce with a minimal test as evidence without committing temporary test files to product code.
