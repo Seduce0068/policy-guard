@@ -1,6 +1,7 @@
 import PolicyGuard
 
 #print axioms PolicyGuard.allowed_iff_no_missing
+#print axioms PolicyGuard.decide_allow_iff_no_missing
 #print axioms PolicyGuard.forcePush_requires_human
 #print axioms PolicyGuard.secretExport_requires_human
 #print axioms PolicyGuard.paidAction_requires_human
@@ -8,3 +9,13 @@ import PolicyGuard
 #print axioms PolicyGuard.public_commitPush_requires_hygiene
 #print axioms PolicyGuard.test_change_requires_expectations_intact
 #print axioms PolicyGuard.prApproveOrMerge_requires_different_harness
+#print axioms PolicyGuard.public_commitPush_no_betterleaks_denies
+#print axioms PolicyGuard.deploy_no_betterleaks_denies
+#print axioms PolicyGuard.forcePush_without_human_not_allowed
+#print axioms PolicyGuard.destructiveDelete_without_human_not_allowed
+#print axioms PolicyGuard.secretExport_without_human_not_allowed
+#print axioms PolicyGuard.paidAction_without_human_not_allowed
+#print axioms PolicyGuard.externalPublish_without_human_not_allowed
+#print axioms PolicyGuard.historyRewrite_without_human_not_allowed
+#print axioms PolicyGuard.mcpAdd_without_human_not_allowed
+#print axioms PolicyGuard.prApproveOrMerge_without_different_harness_not_allowed

@@ -29,11 +29,18 @@ private def escapeJsonString (s : String) : String :=
       | _ => acc.push c)
     ""
 
-private def formatJson (isAllowed : Bool) (missing : List String) : String :=
+private def decisionToString : Decision → String
+  | .allow => "allow"
+  | .forceAsk => "force_ask"
+  | .deny => "deny"
+
+private def formatJson (dec : Decision) (isAllowed : Bool) (missing : List String) : String :=
+  let decisionStr := decisionToString dec
   let allowedStr := if isAllowed then "true" else "false"
   let items := missing.map (fun m => "\"" ++ escapeJsonString m ++ "\"")
   let arr := "[" ++ String.intercalate "," items ++ "]"
-  "{\"allowed\":" ++ allowedStr ++ ",\"missing_facts\":" ++ arr ++ "}"
+  "{\"decision\":\"" ++ decisionStr ++ "\",\"allowed\":" ++ allowedStr ++
+    ",\"missing_facts\":" ++ arr ++ "}"
 
 private def usage : String :=
   String.intercalate "\n"
@@ -89,6 +96,7 @@ def main (args : List String) : IO UInt32 := do
     return 2
   | .ok (some a, f) =>
     let missing := missingFacts a f
+    let dec := decide a f
     let ok := allowed a f
-    IO.println (formatJson ok missing)
+    IO.println (formatJson dec ok missing)
     return if ok then 0 else 1
