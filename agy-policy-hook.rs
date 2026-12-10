@@ -964,22 +964,8 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process
     }
 }
 
-fn eval_lean_missing(action: &str, flags: &[&str]) -> String {
-    let Some(lean_bin) = resolve_lean_bin() else {
-        return "[\"humanApproved\"]".to_string();
-    };
-    let mut cmd = Command::new(&lean_bin);
-    cmd.arg("--action").arg(action);
-    for f in flags {
-        cmd.arg(f);
-    }
-    let Ok(out) = run_with_timeout(&mut cmd, Duration::from_secs(3)) else {
-        return "[\"humanApproved\"]".to_string();
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if let Ok(JsonVal::Obj(map)) = JsonParser::parse_all(stdout.trim())
-        && let Some(arr) = map.get("missing_facts").and_then(JsonVal::as_arr)
-    {
+fn format_missing_facts(map: &BTreeMap<String, JsonVal>) -> String {
+    if let Some(arr) = map.get("missing_facts").and_then(JsonVal::as_arr) {
         let items: Vec<String> = arr
             .iter()
             .filter_map(JsonVal::as_str)
@@ -987,7 +973,49 @@ fn eval_lean_missing(action: &str, flags: &[&str]) -> String {
             .collect();
         return format!("[{}]", items.join(","));
     }
-    "[\"humanApproved\"]".to_string()
+    "[]".to_string()
+}
+
+fn parse_lean_decision_json(stdout: &str, context_msg: &str) -> HookDecision {
+    let Ok(JsonVal::Obj(map)) = JsonParser::parse_all(stdout.trim()) else {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (invalid policy-guard-lean JSON; fail-closed)"
+        ));
+    };
+    let missing = format_missing_facts(&map);
+    match map.get("decision").and_then(JsonVal::as_str) {
+        Some("allow") => HookDecision::allow(),
+        Some("force_ask") => {
+            HookDecision::force_ask(format!("{context_msg} (missing_facts: {missing})"))
+        }
+        Some("deny") => HookDecision::deny(format!("{context_msg} (missing_facts: {missing})")),
+        _ => HookDecision::force_ask(format!(
+            "{context_msg} (unknown or missing lean decision; fail-closed)"
+        )),
+    }
+}
+
+fn eval_lean_decision(action: &str, flags: &[&str], context_msg: &str) -> HookDecision {
+    let Some(lean_bin) = resolve_lean_bin() else {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (policy-guard-lean not found; fail-closed)"
+        ));
+    };
+    let mut cmd = Command::new(&lean_bin);
+    cmd.arg("--action").arg(action);
+    for f in flags {
+        cmd.arg(f);
+    }
+    let out = match run_with_timeout(&mut cmd, Duration::from_secs(3)) {
+        Ok(out) => out,
+        Err(err) => {
+            return HookDecision::force_ask(format!(
+                "{context_msg} (policy-guard-lean failed: {err}; fail-closed)"
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_lean_decision_json(&stdout, context_msg)
 }
 
 fn resolve_repo_path(effective_cwd: &Path, override_opt: Option<&PathBuf>) -> PathBuf {
@@ -1021,7 +1049,9 @@ fn check_git_commit_secrets(repo: &Path) -> Option<HookDecision> {
     }
 
     let Some(bl_bin) = resolve_betterleaks_bin() else {
-        return None;
+        return Some(HookDecision::force_ask(
+            "[policy-guard/Lean4] betterleaks binary not found; staged secret scan skipped (fail-closed)",
+        ));
     };
 
     let mut cmd = Command::new(&bl_bin);
@@ -1043,18 +1073,16 @@ fn check_git_commit_secrets(repo: &Path) -> Option<HookDecision> {
 
     match run_with_timeout(&mut cmd, Duration::from_secs(10)) {
         Ok(out) if out.status.success() => None,
-        Ok(_) => {
-            let missing = eval_lean_missing("commitPush", &["--public"]);
-            Some(HookDecision::deny(format!(
-                "[policy-guard/Lean4] betterleaks detected potential secret(s) in staged changes (missing_facts: {missing})"
-            )))
-        }
-        Err(err) => {
-            let missing = eval_lean_missing("commitPush", &["--public"]);
-            Some(HookDecision::deny(format!(
-                "[policy-guard/Lean4] betterleaks staged scan aborted ({err}) (missing_facts: {missing})"
-            )))
-        }
+        Ok(_) => Some(eval_lean_decision(
+            "commitPush",
+            &["--public"],
+            "[policy-guard/Lean4] betterleaks detected potential secret(s) in staged changes",
+        )),
+        Err(err) => Some(eval_lean_decision(
+            "commitPush",
+            &["--public"],
+            &format!("[policy-guard/Lean4] betterleaks staged scan aborted ({err})"),
+        )),
     }
 }
 
@@ -1126,13 +1154,11 @@ fn check_public_push_sanitization(repo: &Path) -> Option<HookDecision> {
     };
 
     if diff_contains_added_home_path(&diff_text, &home_trimmed) {
-        let missing = eval_lean_missing(
+        return Some(eval_lean_decision(
             "commitPush",
             &["--public", "--betterleaks-passed", "--author-anonymous"],
-        );
-        return Some(HookDecision::force_ask(format!(
-            "[policy-guard/Lean4] added lines in public push contain local home path (missing_facts: {missing})"
-        )));
+            "[policy-guard/Lean4] added lines in public push contain local home path",
+        ));
     }
     None
 }
@@ -1177,30 +1203,26 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
 
         for act in classify_command(stripped) {
             let dec = match act {
-                MatchedAction::ForcePush => {
-                    let missing = eval_lean_missing("forcePush", &[]);
-                    HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] forcePush requires explicit human approval (missing_facts: {missing})"
-                    ))
-                }
-                MatchedAction::HistoryRewrite => {
-                    let missing = eval_lean_missing("historyRewrite", &[]);
-                    HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] historyRewrite requires explicit human approval (missing_facts: {missing})"
-                    ))
-                }
-                MatchedAction::DestructiveDelete => {
-                    let missing = eval_lean_missing("destructiveDelete", &[]);
-                    HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] destructiveDelete outside /tmp requires explicit human approval (missing_facts: {missing})"
-                    ))
-                }
-                MatchedAction::ExternalPublish => {
-                    let missing = eval_lean_missing("externalPublish", &[]);
-                    HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] externalPublish requires explicit human approval (missing_facts: {missing})"
-                    ))
-                }
+                MatchedAction::ForcePush => eval_lean_decision(
+                    "forcePush",
+                    &[],
+                    "[policy-guard/Lean4] forcePush requires explicit human approval",
+                ),
+                MatchedAction::HistoryRewrite => eval_lean_decision(
+                    "historyRewrite",
+                    &[],
+                    "[policy-guard/Lean4] historyRewrite requires explicit human approval",
+                ),
+                MatchedAction::DestructiveDelete => eval_lean_decision(
+                    "destructiveDelete",
+                    &[],
+                    "[policy-guard/Lean4] destructiveDelete outside /tmp requires explicit human approval",
+                ),
+                MatchedAction::ExternalPublish => eval_lean_decision(
+                    "externalPublish",
+                    &[],
+                    "[policy-guard/Lean4] externalPublish requires explicit human approval",
+                ),
                 MatchedAction::GitCommit { repo_override } => {
                     let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
                     check_git_commit_secrets(&repo).unwrap_or_else(HookDecision::allow)
@@ -1223,11 +1245,20 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
 }
 
 fn process_hook_input(stdin_json: &str) -> HookDecision {
+    if stdin_json.trim().is_empty() {
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] empty hook input (fail-closed)",
+        );
+    }
     let Ok(JsonVal::Obj(root)) = JsonParser::parse_all(stdin_json) else {
-        return HookDecision::allow();
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] invalid hook JSON input (fail-closed)",
+        );
     };
     let Some(tool_call) = root.get("toolCall").and_then(JsonVal::as_obj) else {
-        return HookDecision::allow();
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] missing toolCall object in hook input (fail-closed)",
+        );
     };
     if tool_call.get("name").and_then(JsonVal::as_str) != Some("run_command") {
         return HookDecision::allow();
@@ -1238,7 +1269,9 @@ fn process_hook_input(stdin_json: &str) -> HookDecision {
         .and_then(|a| a.get("CommandLine"))
         .and_then(JsonVal::as_str)
     else {
-        return HookDecision::allow();
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] missing CommandLine for run_command (fail-closed)",
+        );
     };
     let cwd = root
         .get("cwd")
@@ -1253,8 +1286,11 @@ fn process_hook_input(stdin_json: &str) -> HookDecision {
 
 fn main() -> ExitCode {
     let mut input = String::new();
-    if io::stdin().read_to_string(&mut input).is_err() || input.trim().is_empty() {
-        println!("{{\"decision\":\"allow\"}}");
+    if io::stdin().read_to_string(&mut input).is_err() {
+        let dec = HookDecision::force_ask(
+            "[policy-guard/Lean4] failed to read hook stdin (fail-closed)",
+        );
+        println!("{}", dec.to_json());
         return ExitCode::SUCCESS;
     }
     let dec = process_hook_input(&input);
@@ -1430,5 +1466,55 @@ mod tests {
         assert!(!diff_contains_added_home_path(diff_ctx_only, "/home/example"));
         let diff_added = "--- a/file\n+++ b/file\n+/home/example/x\n";
         assert!(diff_contains_added_home_path(diff_added, "/home/example"));
+    }
+
+    #[test]
+    fn fail_closed_on_malformed_or_empty_hook_input() {
+        assert_eq!(process_hook_input("").kind, DecisionKind::ForceAsk);
+        assert_eq!(process_hook_input("   \n").kind, DecisionKind::ForceAsk);
+        assert_eq!(process_hook_input("{invalid json").kind, DecisionKind::ForceAsk);
+        assert_eq!(process_hook_input("{}").kind, DecisionKind::ForceAsk);
+        assert_eq!(
+            process_hook_input(r#"{"toolCall":{"name":"run_command","args":{}}}"#).kind,
+            DecisionKind::ForceAsk
+        );
+    }
+
+    #[test]
+    fn allows_non_run_command_tools() {
+        let payload = r#"{"toolCall":{"name":"read_file","args":{"path":"README.md"}}}"#;
+        assert_eq!(process_hook_input(payload).kind, DecisionKind::Allow);
+    }
+
+    #[test]
+    fn maps_lean_decision_json_to_hook_decision() {
+        let allow = parse_lean_decision_json(
+            r#"{"decision":"allow","allowed":true,"missing_facts":[]}"#,
+            "ctx",
+        );
+        assert_eq!(allow.kind, DecisionKind::Allow);
+
+        let ask = parse_lean_decision_json(
+            r#"{"decision":"force_ask","allowed":false,"missing_facts":["humanApproved"]}"#,
+            "ctx",
+        );
+        assert_eq!(ask.kind, DecisionKind::ForceAsk);
+        assert!(ask.reason.contains("humanApproved"));
+
+        let deny = parse_lean_decision_json(
+            r#"{"decision":"deny","allowed":false,"missing_facts":["betterleaksPassed"]}"#,
+            "ctx",
+        );
+        assert_eq!(deny.kind, DecisionKind::Deny);
+        assert!(deny.reason.contains("betterleaksPassed"));
+
+        let malformed = parse_lean_decision_json("not json", "ctx");
+        assert_eq!(malformed.kind, DecisionKind::ForceAsk);
+
+        let unknown = parse_lean_decision_json(
+            r#"{"decision":"mystery","allowed":false,"missing_facts":[]}"#,
+            "ctx",
+        );
+        assert_eq!(unknown.kind, DecisionKind::ForceAsk);
     }
 }

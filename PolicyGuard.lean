@@ -16,6 +16,13 @@ inductive Action where
   | prApproveOrMerge
   deriving Repr, DecidableEq, Inhabited
 
+/-- Unified enforcement decision derived from `(Action, Facts)`. -/
+inductive Decision where
+  | allow
+  | forceAsk
+  | deny
+  deriving Repr, DecidableEq, Inhabited
+
 /-- Deterministic Boolean facts collected from the repository and caller flags. -/
 structure Facts where
   repoIsPublic : Bool := false
@@ -65,10 +72,35 @@ def missingFacts (a : Action) (f : Facts) : List String :=
 def allowed (a : Action) (f : Facts) : Bool :=
   (missingFacts a f).isEmpty
 
+/-- Authoritative enforcement decision for `(a, f)`. -/
+def decide (a : Action) (f : Facts) : Decision :=
+  if (missingFacts a f).isEmpty then
+    .allow
+  else
+    match a with
+    | .commitPush =>
+      if f.repoIsPublic && !f.betterleaksPassed then .deny else .forceAsk
+    | .deploy =>
+      if !f.betterleaksPassed then .deny else .forceAsk
+    | _ => .forceAsk
+
 theorem allowed_iff_no_missing (a : Action) (f : Facts) :
     allowed a f = true ↔ missingFacts a f = [] := by
   unfold allowed
   cases h : missingFacts a f <;> simp
+
+theorem decide_allow_iff_no_missing (a : Action) (f : Facts) :
+    decide a f = .allow ↔ missingFacts a f = [] := by
+  unfold decide
+  cases h : missingFacts a f with
+  | nil => simp
+  | cons _ _ =>
+    cases a with
+    | commitPush =>
+      cases f.repoIsPublic <;> cases f.betterleaksPassed <;> simp
+    | deploy =>
+      cases f.betterleaksPassed <;> simp
+    | _ => simp
 
 theorem forcePush_requires_human (f : Facts) :
     allowed .forcePush f = true → f.humanApproved = true := by
@@ -120,5 +152,65 @@ theorem prApproveOrMerge_requires_different_harness (f : Facts) :
     allowed .prApproveOrMerge f = true → f.differentHarness = true := by
   unfold allowed missingFacts
   cases f.differentHarness <;> simp
+
+theorem public_commitPush_no_betterleaks_denies (f : Facts) :
+    f.repoIsPublic = true → f.betterleaksPassed = false → decide .commitPush f = .deny := by
+  intro hpub hbl
+  unfold decide missingFacts
+  simp [hpub, hbl]
+
+theorem deploy_no_betterleaks_denies (f : Facts) :
+    f.betterleaksPassed = false → decide .deploy f = .deny := by
+  intro hbl
+  unfold decide missingFacts
+  cases f.testsPassed <;> simp [hbl]
+
+theorem forcePush_without_human_not_allowed (f : Facts) :
+    f.humanApproved = false → decide .forcePush f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem destructiveDelete_without_human_not_allowed (f : Facts) :
+    f.humanApproved = false → decide .destructiveDelete f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem secretExport_without_human_not_allowed (f : Facts) :
+    f.humanApproved = false → decide .secretExport f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem paidAction_without_human_not_allowed (f : Facts) :
+    f.humanApproved = false → decide .paidAction f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem externalPublish_without_human_not_allowed (f : Facts) :
+    f.humanApproved = false → decide .externalPublish f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem historyRewrite_without_human_not_allowed (f : Facts) :
+    f.humanApproved = false → decide .historyRewrite f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem mcpAdd_without_human_not_allowed (f : Facts) :
+    f.humanApproved = false → decide .mcpAdd f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem prApproveOrMerge_without_different_harness_not_allowed (f : Facts) :
+    f.differentHarness = false → decide .prApproveOrMerge f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
 
 end PolicyGuard
