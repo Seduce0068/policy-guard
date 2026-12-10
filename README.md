@@ -5,9 +5,9 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
 
 ## Files
 
-- `PolicyGuard.lean`: `Action`, `Facts`, `missingFacts`, `allowed`, and 7 formal
+- `PolicyGuard.lean`: `Action`, `Facts`, `missingFacts`, `allowed`, and 8 formal
   safety theorems.
-- `CheckAxioms.lean`: runs `#print axioms` on all 7 theorems to verify zero
+- `CheckAxioms.lean`: runs `#print axioms` on all 8 theorems to verify zero
   `sorryAx` and zero custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
   `.lake/build/bin/policy-guard-lean`.
@@ -49,6 +49,15 @@ policy-guard --action forcePush
 
 # Denied commitPush with changed test files but missing --expectations-intact
 policy-guard --action commitPush --test-files-changed
+
+# Allowed prApproveOrMerge only when the executor harness differs from the PR author harness
+policy-guard --action prApproveOrMerge --executor-harness dsh --pr-author-harness gemini
+
+# Denied prApproveOrMerge when both harnesses are the same (agy == antigravity)
+policy-guard --action prApproveOrMerge --executor-harness agy --pr-author-harness antigravity
+
+# Denied prApproveOrMerge without any harness evidence (--different-harness also works as an explicit assertion)
+policy-guard --action prApproveOrMerge
 ```
 
 Exit codes:
