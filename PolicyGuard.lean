@@ -13,6 +13,7 @@ inductive Action where
   | mcpAdd
   | mcpReduce
   | readOnly
+  | prApproveOrMerge
   deriving Repr, DecidableEq, Inhabited
 
 /-- Deterministic Boolean facts collected from the repository and caller flags. -/
@@ -25,6 +26,7 @@ structure Facts where
   testFilesChanged : Bool := false
   expectationsIntact : Bool := false
   humanApproved : Bool := false
+  differentHarness : Bool := false
   deriving Repr, DecidableEq, Inhabited
 
 /-- Returns the list of missing required fact names for `(a, f)`. -/
@@ -56,6 +58,8 @@ def missingFacts (a : Action) (f : Facts) : List String :=
     (if f.humanApproved then [] else ["humanApproved"])
   | .mcpReduce
   | .readOnly => []
+  | .prApproveOrMerge =>
+    if f.differentHarness then [] else ["differentHarness"]
 
 /-- An action is allowed iff no required facts are missing. -/
 def allowed (a : Action) (f : Facts) : Bool :=
@@ -111,5 +115,10 @@ theorem test_change_requires_expectations_intact (f : Facts) :
     cases h4 : f.authorAnonymous <;>
     cases h5 : f.expectationsIntact <;>
     simp_all
+
+theorem prApproveOrMerge_requires_different_harness (f : Facts) :
+    allowed .prApproveOrMerge f = true → f.differentHarness = true := by
+  unfold allowed missingFacts
+  cases f.differentHarness <;> simp
 
 end PolicyGuard
