@@ -7,3 +7,4 @@ import PolicyGuard
 #print axioms PolicyGuard.destructiveDelete_requires_human
 #print axioms PolicyGuard.public_commitPush_requires_hygiene
 #print axioms PolicyGuard.test_change_requires_expectations_intact
+#print axioms PolicyGuard.prApproveOrMerge_requires_different_harness

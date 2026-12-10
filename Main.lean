@@ -14,6 +14,7 @@ private def parseAction : String → Option Action
   | "mcpAdd" => some .mcpAdd
   | "mcpReduce" => some .mcpReduce
   | "readOnly" => some .readOnly
+  | "prApproveOrMerge" => some .prApproveOrMerge
   | _ => none
 
 private def escapeJsonString (s : String) : String :=
@@ -39,7 +40,7 @@ private def usage : String :=
     [ "Usage: policy-guard-lean --action <name> [flags]"
     , "Actions:"
     , "  commitPush, forcePush, historyRewrite, deploy, externalPublish,"
-    , "  destructiveDelete, secretExport, paidAction, mcpAdd, mcpReduce, readOnly"
+    , "  destructiveDelete, secretExport, paidAction, mcpAdd, mcpReduce, readOnly, prApproveOrMerge"
     , "Flags:"
     , "  --public"
     , "  --betterleaks-passed"
@@ -49,6 +50,7 @@ private def usage : String :=
     , "  --test-files-changed"
     , "  --expectations-intact"
     , "  --human-approved"
+    , "  --different-harness"
     ]
 
 private partial def parseArgs (args : List String) (act : Option Action) (facts : Facts) :
@@ -69,6 +71,7 @@ private partial def parseArgs (args : List String) (act : Option Action) (facts 
   | "--test-files-changed" :: rest => parseArgs rest act { facts with testFilesChanged := true }
   | "--expectations-intact" :: rest => parseArgs rest act { facts with expectationsIntact := true }
   | "--human-approved" :: rest => parseArgs rest act { facts with humanApproved := true }
+  | "--different-harness" :: rest => parseArgs rest act { facts with differentHarness := true }
   | flag :: _ => .error s!"unknown flag: {flag}"
 
 def main (args : List String) : IO UInt32 := do
