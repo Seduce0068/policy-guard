@@ -986,9 +986,9 @@ fn parse_lean_decision_json(stdout: &str, context_msg: &str) -> HookDecision {
     match map.get("decision").and_then(JsonVal::as_str) {
         Some("allow") => HookDecision::allow(),
         Some("force_ask") => {
-            HookDecision::force_ask(format!("{context_msg} (missing_facts: {missing})"))
+            HookDecision::force_ask(format!("{context_msg}（不足条件: {missing}）"))
         }
-        Some("deny") => HookDecision::deny(format!("{context_msg} (missing_facts: {missing})")),
+        Some("deny") => HookDecision::deny(format!("{context_msg}（不足条件: {missing}）")),
         _ => HookDecision::force_ask(format!(
             "{context_msg} (unknown or missing lean decision; fail-closed)"
         )),
@@ -1206,22 +1206,22 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                 MatchedAction::ForcePush => eval_lean_decision(
                     "forcePush",
                     &[],
-                    "[policy-guard/Lean4] forcePush requires explicit human approval",
+                    "[policy-guard/Lean4] 【確認要】リモート履歴の強制作成・上書き（forcePush）: リモートブランチの履歴を書き換える操作です。対象ブランチと差分を確認してから許可してください",
                 ),
                 MatchedAction::HistoryRewrite => eval_lean_decision(
                     "historyRewrite",
                     &[],
-                    "[policy-guard/Lean4] historyRewrite requires explicit human approval",
+                    "[policy-guard/Lean4] 【確認要】ローカル履歴の書き換え・強制リセット（historyRewrite）: 未保存変更や未プッシュのコミットが消える可能性があります。事前確認の根拠を見てから許可してください",
                 ),
                 MatchedAction::DestructiveDelete => eval_lean_decision(
                     "destructiveDelete",
                     &[],
-                    "[policy-guard/Lean4] destructiveDelete outside /tmp requires explicit human approval",
+                    "[policy-guard/Lean4] 【確認要】/tmp 外での破壊的削除（destructiveDelete）: 削除対象が復元不能になる可能性があります。対象パスを確認してから許可してください",
                 ),
                 MatchedAction::ExternalPublish => eval_lean_decision(
                     "externalPublish",
                     &[],
-                    "[policy-guard/Lean4] externalPublish requires explicit human approval",
+                    "[policy-guard/Lean4] 【確認要】外部公開・配布操作（externalPublish）: パッケージやリポジトリが外部へ公開されます。機密情報や公開範囲を確認してから許可してください",
                 ),
                 MatchedAction::GitCommit { repo_override } => {
                     let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
@@ -1500,6 +1500,7 @@ mod tests {
         );
         assert_eq!(ask.kind, DecisionKind::ForceAsk);
         assert!(ask.reason.contains("humanApproved"));
+        assert!(ask.reason.contains("不足条件"));
 
         let deny = parse_lean_decision_json(
             r#"{"decision":"deny","allowed":false,"missing_facts":["betterleaksPassed"]}"#,
