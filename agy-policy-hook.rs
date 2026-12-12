@@ -783,7 +783,21 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                     }
                 }
                 "commit" => {
+                    let mut amend = false;
+                    let mut double_dash = false;
+                    for a in sub_args {
+                        if !double_dash && a == "--" {
+                            double_dash = true;
+                            continue;
+                        }
+                        if !double_dash && a == "--amend" {
+                            amend = true;
+                        }
+                    }
                     actions.push(MatchedAction::GitCommit { repo_override });
+                    if amend {
+                        actions.push(MatchedAction::HistoryRewrite);
+                    }
                 }
                 _ => {}
             }
@@ -874,6 +888,8 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                         actions.push(MatchedAction::ExternalPublish);
                     }
                 }
+            } else if pos.first() == Some(&"gist") && pos.get(1) == Some(&"create") {
+                actions.push(MatchedAction::ExternalPublish);
             }
         }
         _ => {}
@@ -964,22 +980,8 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process
     }
 }
 
-fn eval_lean_missing(action: &str, flags: &[&str]) -> String {
-    let Some(lean_bin) = resolve_lean_bin() else {
-        return "[\"humanApproved\"]".to_string();
-    };
-    let mut cmd = Command::new(&lean_bin);
-    cmd.arg("--action").arg(action);
-    for f in flags {
-        cmd.arg(f);
-    }
-    let Ok(out) = run_with_timeout(&mut cmd, Duration::from_secs(3)) else {
-        return "[\"humanApproved\"]".to_string();
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if let Ok(JsonVal::Obj(map)) = JsonParser::parse_all(stdout.trim())
-        && let Some(arr) = map.get("missing_facts").and_then(JsonVal::as_arr)
-    {
+fn format_missing_facts(map: &BTreeMap<String, JsonVal>) -> String {
+    if let Some(arr) = map.get("missing_facts").and_then(JsonVal::as_arr) {
         let items: Vec<String> = arr
             .iter()
             .filter_map(JsonVal::as_str)
@@ -987,7 +989,49 @@ fn eval_lean_missing(action: &str, flags: &[&str]) -> String {
             .collect();
         return format!("[{}]", items.join(","));
     }
-    "[\"humanApproved\"]".to_string()
+    "[]".to_string()
+}
+
+fn parse_lean_decision_json(stdout: &str, context_msg: &str) -> HookDecision {
+    let Ok(JsonVal::Obj(map)) = JsonParser::parse_all(stdout.trim()) else {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (invalid policy-guard-lean JSON; fail-closed)"
+        ));
+    };
+    let missing = format_missing_facts(&map);
+    match map.get("decision").and_then(JsonVal::as_str) {
+        Some("allow") => HookDecision::allow(),
+        Some("force_ask") => {
+            HookDecision::force_ask(format!("{context_msg}（不足条件: {missing}）"))
+        }
+        Some("deny") => HookDecision::deny(format!("{context_msg}（不足条件: {missing}）")),
+        _ => HookDecision::force_ask(format!(
+            "{context_msg} (unknown or missing lean decision; fail-closed)"
+        )),
+    }
+}
+
+fn eval_lean_decision(action: &str, flags: &[&str], context_msg: &str) -> HookDecision {
+    let Some(lean_bin) = resolve_lean_bin() else {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (policy-guard-lean not found; fail-closed)"
+        ));
+    };
+    let mut cmd = Command::new(&lean_bin);
+    cmd.arg("--action").arg(action);
+    for f in flags {
+        cmd.arg(f);
+    }
+    let out = match run_with_timeout(&mut cmd, Duration::from_secs(3)) {
+        Ok(out) => out,
+        Err(err) => {
+            return HookDecision::force_ask(format!(
+                "{context_msg} (policy-guard-lean failed: {err}; fail-closed)"
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_lean_decision_json(&stdout, context_msg)
 }
 
 fn resolve_repo_path(effective_cwd: &Path, override_opt: Option<&PathBuf>) -> PathBuf {
@@ -999,32 +1043,59 @@ fn resolve_repo_path(effective_cwd: &Path, override_opt: Option<&PathBuf>) -> Pa
 }
 
 fn check_git_commit_secrets(repo: &Path) -> Option<HookDecision> {
-    let inside = Command::new("git")
+    check_git_commit_secrets_with(repo, resolve_betterleaks_bin().as_deref())
+}
+
+fn check_git_commit_secrets_with(repo: &Path, bl_bin: Option<&Path>) -> Option<HookDecision> {
+    let inside = match Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(err) => {
+            return Some(HookDecision::force_ask(format!(
+                "[policy-guard/Lean4] git を実行できません ({err}); ステージ済みシークレット検査が不能です (fail-closed)"
+            )));
+        }
+    };
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-        return None;
+        return Some(HookDecision::force_ask(
+            "[policy-guard/Lean4] git work tree を確認できません; ステージ済みシークレット検査が不能です (fail-closed)",
+        ));
     }
 
-    // Skip betterleaks when there are no staged changes.
-    let diff_cached = Command::new("git")
+    let diff_cached = match Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(["diff", "--cached", "--quiet"])
         .output()
-        .ok()?;
-    if diff_cached.status.code() != Some(1) {
-        return None;
+    {
+        Ok(out) => out,
+        Err(err) => {
+            return Some(HookDecision::force_ask(format!(
+                "[policy-guard/Lean4] git diff --cached を実行できません ({err}); (fail-closed)"
+            )));
+        }
+    };
+    match diff_cached.status.code() {
+        Some(0) => return None,
+        Some(1) => {}
+        other => {
+            return Some(HookDecision::force_ask(format!(
+                "[policy-guard/Lean4] git diff --cached が異常終了しました (exit {other:?}); ステージ済みシークレット検査が不能です (fail-closed)"
+            )));
+        }
     }
 
-    let Some(bl_bin) = resolve_betterleaks_bin() else {
-        return None;
+    let Some(bl_bin) = bl_bin else {
+        return Some(HookDecision::force_ask(
+            "[policy-guard/Lean4] betterleaks binary not found; staged secret scan skipped (fail-closed)",
+        ));
     };
 
-    let mut cmd = Command::new(&bl_bin);
+    let mut cmd = Command::new(bl_bin);
     cmd.current_dir(repo).args([
         "git",
         "--staged",
@@ -1043,18 +1114,16 @@ fn check_git_commit_secrets(repo: &Path) -> Option<HookDecision> {
 
     match run_with_timeout(&mut cmd, Duration::from_secs(10)) {
         Ok(out) if out.status.success() => None,
-        Ok(_) => {
-            let missing = eval_lean_missing("commitPush", &["--public"]);
-            Some(HookDecision::deny(format!(
-                "[policy-guard/Lean4] betterleaks detected potential secret(s) in staged changes (missing_facts: {missing})"
-            )))
-        }
-        Err(err) => {
-            let missing = eval_lean_missing("commitPush", &["--public"]);
-            Some(HookDecision::deny(format!(
-                "[policy-guard/Lean4] betterleaks staged scan aborted ({err}) (missing_facts: {missing})"
-            )))
-        }
+        Ok(_) => Some(eval_lean_decision(
+            "commitPush",
+            &["--public"],
+            "[policy-guard/Lean4] betterleaks detected potential secret(s) in staged changes",
+        )),
+        Err(err) => Some(eval_lean_decision(
+            "commitPush",
+            &["--public"],
+            &format!("[policy-guard/Lean4] betterleaks staged scan aborted ({err})"),
+        )),
     }
 }
 
@@ -1082,6 +1151,19 @@ fn diff_contains_added_home_path(diff_text: &str, home_str: &str) -> bool {
         }
     }
     false
+}
+
+/// INVARIANT: a detected home-path leak in a public push is never allowed.
+/// The Lean action yields `deny` without sanitization evidence; an accidental
+/// `allow` from a future call-site flag change is escalated, not trusted.
+fn escalate_public_push_decision(dec: HookDecision) -> HookDecision {
+    if dec.kind == DecisionKind::Allow {
+        HookDecision::deny(
+            "[policy-guard/Lean4] 【拒否】public push の追加行にローカルホームパスが含まれています: サニタイズ未確認の allow は受理しません（fail-closed）",
+        )
+    } else {
+        dec
+    }
 }
 
 fn check_public_push_sanitization(repo: &Path) -> Option<HookDecision> {
@@ -1126,12 +1208,10 @@ fn check_public_push_sanitization(repo: &Path) -> Option<HookDecision> {
     };
 
     if diff_contains_added_home_path(&diff_text, &home_trimmed) {
-        let missing = eval_lean_missing(
-            "commitPush",
-            &["--public", "--betterleaks-passed", "--author-anonymous"],
-        );
-        return Some(HookDecision::force_ask(format!(
-            "[policy-guard/Lean4] added lines in public push contain local home path (missing_facts: {missing})"
+        return Some(escalate_public_push_decision(eval_lean_decision(
+            "publicPushSanitization",
+            &[],
+            "[policy-guard/Lean4] 【拒否】public push の追加行にローカルホームパスが含まれています（publicPushSanitization）: パスを除去・サニタイズしてから push してください",
         )));
     }
     None
@@ -1177,30 +1257,26 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
 
         for act in classify_command(stripped) {
             let dec = match act {
-                MatchedAction::ForcePush => {
-                    let missing = eval_lean_missing("forcePush", &[]);
-                    HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] forcePush requires explicit human approval (missing_facts: {missing})"
-                    ))
-                }
-                MatchedAction::HistoryRewrite => {
-                    let missing = eval_lean_missing("historyRewrite", &[]);
-                    HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] historyRewrite requires explicit human approval (missing_facts: {missing})"
-                    ))
-                }
-                MatchedAction::DestructiveDelete => {
-                    let missing = eval_lean_missing("destructiveDelete", &[]);
-                    HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] destructiveDelete outside /tmp requires explicit human approval (missing_facts: {missing})"
-                    ))
-                }
-                MatchedAction::ExternalPublish => {
-                    let missing = eval_lean_missing("externalPublish", &[]);
-                    HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] externalPublish requires explicit human approval (missing_facts: {missing})"
-                    ))
-                }
+                MatchedAction::ForcePush => eval_lean_decision(
+                    "forcePush",
+                    &[],
+                    "[policy-guard/Lean4] 【確認要】リモート履歴の強制作成・上書き（forcePush）: リモートブランチの履歴を書き換える操作です。対象ブランチと差分を確認してから許可してください",
+                ),
+                MatchedAction::HistoryRewrite => eval_lean_decision(
+                    "historyRewrite",
+                    &[],
+                    "[policy-guard/Lean4] 【確認要】ローカル履歴の書き換え・強制リセット（historyRewrite）: 未保存変更や未プッシュのコミットが消える可能性があります。事前確認の根拠を見てから許可してください",
+                ),
+                MatchedAction::DestructiveDelete => eval_lean_decision(
+                    "destructiveDelete",
+                    &[],
+                    "[policy-guard/Lean4] 【確認要】/tmp 外での破壊的削除（destructiveDelete）: 削除対象が復元不能になる可能性があります。対象パスを確認してから許可してください",
+                ),
+                MatchedAction::ExternalPublish => eval_lean_decision(
+                    "externalPublish",
+                    &[],
+                    "[policy-guard/Lean4] 【確認要】外部公開・配布操作（externalPublish）: パッケージやリポジトリが外部へ公開されます。機密情報や公開範囲を確認してから許可してください",
+                ),
                 MatchedAction::GitCommit { repo_override } => {
                     let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
                     check_git_commit_secrets(&repo).unwrap_or_else(HookDecision::allow)
@@ -1223,11 +1299,20 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
 }
 
 fn process_hook_input(stdin_json: &str) -> HookDecision {
+    if stdin_json.trim().is_empty() {
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] empty hook input (fail-closed)",
+        );
+    }
     let Ok(JsonVal::Obj(root)) = JsonParser::parse_all(stdin_json) else {
-        return HookDecision::allow();
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] invalid hook JSON input (fail-closed)",
+        );
     };
     let Some(tool_call) = root.get("toolCall").and_then(JsonVal::as_obj) else {
-        return HookDecision::allow();
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] missing toolCall object in hook input (fail-closed)",
+        );
     };
     if tool_call.get("name").and_then(JsonVal::as_str) != Some("run_command") {
         return HookDecision::allow();
@@ -1238,7 +1323,9 @@ fn process_hook_input(stdin_json: &str) -> HookDecision {
         .and_then(|a| a.get("CommandLine"))
         .and_then(JsonVal::as_str)
     else {
-        return HookDecision::allow();
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] missing CommandLine for run_command (fail-closed)",
+        );
     };
     let cwd = root
         .get("cwd")
@@ -1253,8 +1340,11 @@ fn process_hook_input(stdin_json: &str) -> HookDecision {
 
 fn main() -> ExitCode {
     let mut input = String::new();
-    if io::stdin().read_to_string(&mut input).is_err() || input.trim().is_empty() {
-        println!("{{\"decision\":\"allow\"}}");
+    if io::stdin().read_to_string(&mut input).is_err() {
+        let dec = HookDecision::force_ask(
+            "[policy-guard/Lean4] failed to read hook stdin (fail-closed)",
+        );
+        println!("{}", dec.to_json());
         return ExitCode::SUCCESS;
     }
     let dec = process_hook_input(&input);
@@ -1430,5 +1520,166 @@ mod tests {
         assert!(!diff_contains_added_home_path(diff_ctx_only, "/home/example"));
         let diff_added = "--- a/file\n+++ b/file\n+/home/example/x\n";
         assert!(diff_contains_added_home_path(diff_added, "/home/example"));
+    }
+
+    #[test]
+    fn fail_closed_on_malformed_or_empty_hook_input() {
+        assert_eq!(process_hook_input("").kind, DecisionKind::ForceAsk);
+        assert_eq!(process_hook_input("   \n").kind, DecisionKind::ForceAsk);
+        assert_eq!(process_hook_input("{invalid json").kind, DecisionKind::ForceAsk);
+        assert_eq!(process_hook_input("{}").kind, DecisionKind::ForceAsk);
+        assert_eq!(
+            process_hook_input(r#"{"toolCall":{"name":"run_command","args":{}}}"#).kind,
+            DecisionKind::ForceAsk
+        );
+    }
+
+    #[test]
+    fn allows_non_run_command_tools() {
+        let payload = r#"{"toolCall":{"name":"read_file","args":{"path":"README.md"}}}"#;
+        assert_eq!(process_hook_input(payload).kind, DecisionKind::Allow);
+    }
+
+    #[test]
+    fn maps_lean_decision_json_to_hook_decision() {
+        let allow = parse_lean_decision_json(
+            r#"{"decision":"allow","allowed":true,"missing_facts":[]}"#,
+            "ctx",
+        );
+        assert_eq!(allow.kind, DecisionKind::Allow);
+
+        let ask = parse_lean_decision_json(
+            r#"{"decision":"force_ask","allowed":false,"missing_facts":["humanApproved"]}"#,
+            "ctx",
+        );
+        assert_eq!(ask.kind, DecisionKind::ForceAsk);
+        assert!(ask.reason.contains("humanApproved"));
+        assert!(ask.reason.contains("不足条件"));
+
+        let deny = parse_lean_decision_json(
+            r#"{"decision":"deny","allowed":false,"missing_facts":["betterleaksPassed"]}"#,
+            "ctx",
+        );
+        assert_eq!(deny.kind, DecisionKind::Deny);
+        assert!(deny.reason.contains("betterleaksPassed"));
+
+        let malformed = parse_lean_decision_json("not json", "ctx");
+        assert_eq!(malformed.kind, DecisionKind::ForceAsk);
+
+        let unknown = parse_lean_decision_json(
+            r#"{"decision":"mystery","allowed":false,"missing_facts":[]}"#,
+            "ctx",
+        );
+        assert_eq!(unknown.kind, DecisionKind::ForceAsk);
+    }
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!("agy-hook-{label}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git should be executable")
+    }
+
+    fn make_temp_git_repo(label: &str) -> PathBuf {
+        let dir = make_temp_dir(label);
+        assert!(run_git(&dir, &["init", "-q"]).status.success());
+        assert!(run_git(&dir, &["config", "user.email", "test@example.com"]).status.success());
+        assert!(run_git(&dir, &["config", "user.name", "test"]).status.success());
+        assert!(run_git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"]).status.success());
+        dir
+    }
+
+    #[test]
+    fn detects_amend_as_history_rewrite() {
+        assert_eq!(
+            classify_cmd_line("git commit --amend --no-edit"),
+            vec![
+                MatchedAction::GitCommit { repo_override: None },
+                MatchedAction::HistoryRewrite,
+            ]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit -m msg"),
+            vec![MatchedAction::GitCommit { repo_override: None }]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit -- --amend"),
+            vec![MatchedAction::GitCommit { repo_override: None }]
+        );
+    }
+
+    #[test]
+    fn detects_gh_gist_create_as_external_publish() {
+        assert_eq!(
+            classify_cmd_line("gh gist create notes.md"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_cmd_line("gh gist create -f notes.md"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert!(classify_cmd_line("gh gist create --help").is_empty());
+        assert!(classify_cmd_line("gh gist list").is_empty());
+    }
+
+    #[test]
+    fn public_push_home_path_decision_never_allows() {
+        assert_eq!(
+            escalate_public_push_decision(HookDecision::allow()).kind,
+            DecisionKind::Deny
+        );
+        assert_eq!(
+            escalate_public_push_decision(HookDecision::force_ask("x")).kind,
+            DecisionKind::ForceAsk
+        );
+        assert_eq!(
+            escalate_public_push_decision(HookDecision::deny("y")).kind,
+            DecisionKind::Deny
+        );
+    }
+
+    #[test]
+    fn commit_secret_scan_is_fail_closed_without_betterleaks() {
+        let repo = make_temp_git_repo("bl-missing");
+        fs::write(repo.join("secret.txt"), "token = \"dummy\"\n").unwrap();
+        assert!(run_git(&repo, &["add", "secret.txt"]).status.success());
+
+        let dec = check_git_commit_secrets_with(&repo, None).expect("must be fail-closed");
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("betterleaks"));
+
+        assert!(run_git(&repo, &["reset", "-q"]).status.success());
+        assert_eq!(check_git_commit_secrets_with(&repo, None), None);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn commit_secret_scan_rejects_non_git_path() {
+        let dir = make_temp_dir("not-git");
+        let dec = check_git_commit_secrets_with(&dir, None).expect("must be fail-closed");
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_secret_scan_fails_closed_on_git_error() {
+        let repo = make_temp_git_repo("corrupt-index");
+        fs::write(repo.join(".git/index"), b"not an index").unwrap();
+        let dec = check_git_commit_secrets_with(&repo, None).expect("must be fail-closed");
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("diff --cached"));
+        let _ = fs::remove_dir_all(&repo);
     }
 }

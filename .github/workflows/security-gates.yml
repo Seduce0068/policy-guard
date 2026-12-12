@@ -1,0 +1,159 @@
+name: security-gates
+
+on:
+  pull_request:
+    branches: ["**"]
+  push:
+    branches: ["main", "master"]
+    tags: ["*"]
+  schedule:
+    - cron: "17 18 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diff-gates:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine commit range
+        id: range
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "spec=${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            echo "spec=${{ github.event.before }}..${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "spec=${{ github.sha }}^!" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Identity check (author & committer)
+        env:
+          ALLOWED_EMAIL_REGEX: '^[0-9]+\+[^@]+@users\.noreply\.github\.com$|^noreply@github\.com$'
+          SPEC: ${{ steps.range.outputs.spec }}
+        run: |
+          set -euo pipefail
+          bad="$(git log --format='%H %ae %ce' "$SPEC" | while read -r sha ae ce; do
+            if [[ ! "$ae" =~ $ALLOWED_EMAIL_REGEX ]] || [[ ! "$ce" =~ $ALLOWED_EMAIL_REGEX ]]; then
+              echo "$sha"
+            fi
+          done)"
+          if [ -n "$bad" ]; then
+            echo "::error::許可外メール（author/committer）を検知しました:"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: PII regex gate
+        env:
+          SPEC: ${{ steps.range.outputs.spec }}
+          SECRET_PATTERNS: ${{ secrets.HYGIENE_PII_PATTERNS }}
+        run: |
+          set -euo pipefail
+          GENERIC='(/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/|[a-zA-Z0-9._-]+\.ts\.net)'
+          ADDED="$(git log -p --unified=0 "$SPEC" | awk '
+            /^commit / { c=$2; next }
+            /^\+\+\+ b\// { f=substr($0,7); next }
+            /^\+[^+]/ { line=substr($0,2); if (line !~ /hygiene-allow:/) print c ":" f ":" line }
+          ')"
+          [ -z "$ADDED" ] && exit 0
+          if hit="$(printf '%s\n' "$ADDED" | grep -En "$GENERIC" | cut -d: -f1-3 | head -n 10)" && [ -n "$hit" ]; then
+            echo "::error::汎用 PII パターンを検知しました:"
+            echo "$hit"
+            exit 1
+          fi
+          if [ -n "$SECRET_PATTERNS" ]; then
+            PAT_FILE="$(mktemp)"
+            trap 'rm -f "$PAT_FILE"' EXIT
+            printf '%s\n' "$SECRET_PATTERNS" | grep -Ev '^\s*(#|$)' > "$PAT_FILE" || true
+            if [ -s "$PAT_FILE" ]; then
+              if hit="$(printf '%s\n' "$ADDED" | grep -Enf "$PAT_FILE" | cut -d: -f1-3 | head -n 10)" && [ -n "$hit" ]; then
+                echo "::error::固有 PII パターンを検知しました（一致文字列は非表示）:"
+                echo "$hit"
+                exit 1
+              fi
+            fi
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Install Betterleaks
+        run: |
+          set -euo pipefail
+          go install github.com/betterleaks/betterleaks@v1.10.1
+
+      - name: Betterleaks diff scan
+        env:
+          SPEC: ${{ steps.range.outputs.spec }}
+        run: |
+          set -euo pipefail
+          "$(go env GOPATH)/bin/betterleaks" git --no-banner --redact --exit-code 1 --log-opts "$SPEC" .
+
+      - name: Image OCR advisory (non-blocking)
+        env:
+          SPEC: ${{ steps.range.outputs.spec }}
+        run: |
+          set -euo pipefail
+          IMGS="$(git diff --name-only --diff-filter=ACMR "$SPEC" | grep -Ei '\.(png|jpe?g|webp)$' || true)"
+          [ -z "$IMGS" ] && exit 0
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr >/dev/null
+          echo "### 変更画像の OCR 抽出結果（目視レビュー補助）" >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r img; do
+            [ -f "$img" ] || continue
+            echo "::warning file=${img}::画像が追加/変更されました。OS ユーザー名・実機スペックのマスクを目視確認してください。"
+            echo "#### ${img}" >> "$GITHUB_STEP_SUMMARY"
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            tesseract "$img" stdout --psm 6 2>/dev/null | head -n 40 >> "$GITHUB_STEP_SUMMARY" || true
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$IMGS"
+
+  full-history-audit:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Full-history identity check
+        env:
+          ALLOWED_EMAIL_REGEX: '^[0-9]+\+[^@]+@users\.noreply\.github\.com$|^noreply@github\.com$'
+        run: |
+          set -euo pipefail
+          bad="$(git log --all --format='%H %ae %ce' | while read -r sha ae ce; do
+            if [[ ! "$ae" =~ $ALLOWED_EMAIL_REGEX ]] || [[ ! "$ce" =~ $ALLOWED_EMAIL_REGEX ]]; then
+              echo "$sha"
+            fi
+          done)"
+          if [ -n "$bad" ]; then
+            echo "::error::履歴内に許可外メールを検知しました:"
+            echo "$bad" | head -n 20
+            exit 1
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Full-history betterleaks scan
+        run: |
+          set -euo pipefail
+          go install github.com/betterleaks/betterleaks@v1.10.1
+          "$(go env GOPATH)/bin/betterleaks" git --no-banner --redact --exit-code 1 .
