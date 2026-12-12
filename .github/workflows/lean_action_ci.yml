@@ -1,14 +1,104 @@
-name: Lean Action CI
+name: Policy Guard Deterministic CI
 
 on:
   push:
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lean-and-determinism:
+    name: Lean Formal Verification & Determinism
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: leanprover/lean-action@v1
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Lean & Build
+        uses: leanprover/lean-action@v1
+        with:
+          build-args: "--wfail"
+
+      - name: Verify Axioms (forbid sorryAx and custom axioms)
+        run: |
+          set -euo pipefail
+          out="$(lake env lean CheckAxioms.lean 2>&1)"
+          echo "$out"
+          if echo "$out" | grep -E "sorryAx|error:"; then
+            echo "::error::Forbidden axiom or Lean error detected."
+            exit 1
+          fi
+          unexpected="$(echo "$out" | grep 'depends on axioms:' | grep -Ev '^.+depends on axioms: \[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]$' || true)"
+          if [ -n "$unexpected" ]; then
+            echo "::error::Unexpected axiom detected: $unexpected"
+            exit 1
+          fi
+
+      - name: Deterministic CLI Smoke Tests (policy-guard-lean)
+        run: |
+          set -euo pipefail
+          BIN=".lake/build/bin/policy-guard-lean"
+          test -x "$BIN"
+
+          # 1. readOnly is always allowed (exit 0)
+          out="$("$BIN" --action readOnly)"
+          test "$out" = '{"allowed":true,"missing_facts":[]}'
+
+          # 2. forcePush without human-approved is denied (exit 1)
+          set +e
+          out="$("$BIN" --action forcePush)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"allowed":false'
+
+          # 3. forcePush with human-approved is allowed (exit 0)
+          out="$("$BIN" --action forcePush --human-approved)"
+          test "$out" = '{"allowed":true,"missing_facts":[]}'
+
+          # 4. prApproveOrMerge without different-harness is denied (exit 1)
+          set +e
+          out="$("$BIN" --action prApproveOrMerge)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"allowed":false'
+
+          # 5. prApproveOrMerge with different-harness is allowed (exit 0)
+          out="$("$BIN" --action prApproveOrMerge --different-harness)"
+          test "$out" = '{"allowed":true,"missing_facts":[]}'
+
+          # 6. public commitPush without hygiene flags is denied (exit 1)
+          set +e
+          out="$("$BIN" --action commitPush --public)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"allowed":false'
+
+  rust-check:
+    name: Rust Strict Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile std-only Rust binaries (edition 2024, deny warnings)
+        run: |
+          set -euo pipefail
+          rustc --version
+          tail -n +2 policy-guard.rs > /tmp/policy-guard.rs
+          rustc --edition 2024 -D warnings /tmp/policy-guard.rs -o /tmp/policy-guard
+          rustc --edition 2024 -D warnings agy-policy-hook.rs -o /tmp/agy-policy-hook
+          /tmp/policy-guard --help > /dev/null
+          # Future: if Cargo.toml is added, run cargo audit / cargo deny check here
