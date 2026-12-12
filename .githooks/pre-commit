@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ALLOWED_EMAIL_REGEX="${HYGIENE_ALLOWED_EMAIL_REGEX:-^[0-9]+\+[^@]+@users\.noreply\.github\.com$}"
+LOCAL_PII_FILE="${HYGIENE_PII_PATTERNS_FILE:-$HOME/.config/git-hygiene/pii-patterns.txt}"
+GENERIC_PII_REGEX='(/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/|[a-zA-Z0-9._-]+\.ts\.net)'
+
+err() { printf '[pre-commit][BLOCK] %s\n' "$*" >&2; }
+warn() { printf '[pre-commit][WARN]  %s\n' "$*" >&2; }
+
+find_betterleaks() {
+  local found
+  found=$(command -v betterleaks 2>/dev/null || true)
+  if [[ -z $found && -n ${HOME:-} && -x $HOME/.local/bin/betterleaks ]]; then
+    found=$HOME/.local/bin/betterleaks
+  fi
+  printf '%s' "$found"
+}
+
+betterleaks_bin="$(find_betterleaks)"
+if [[ -z "$betterleaks_bin" ]]; then
+  err "betterleaks が見つかりません（fail-closed）。導入するか PATH を確認してください。"
+  exit 1
+fi
+
+extract_email() {
+  printf '%s' "$1" | sed -n 's/.*<\([^>]*\)>.*/\1/p'
+}
+
+author_email="$(extract_email "$(git var GIT_AUTHOR_IDENT)")"
+committer_email="$(extract_email "$(git var GIT_COMMITTER_IDENT)")"
+
+if [[ ! "$author_email" =~ $ALLOWED_EMAIL_REGEX ]]; then
+  err "許可されていない author メールです（noreply 形式を設定してください）。"
+  exit 1
+fi
+if [[ ! "$committer_email" =~ $ALLOWED_EMAIL_REGEX ]]; then
+  err "許可されていない committer メールです（noreply 形式を設定してください）。"
+  exit 1
+fi
+
+added_lines="$(git diff --cached --unified=0 --diff-filter=ACMR -- . | awk '
+  /^\+\+\+ b\// { file = substr($0, 7); next }
+  /^\+[^+]/ {
+    line = substr($0, 2)
+    if (line !~ /hygiene-allow:/) print file ":" line
+  }
+')"
+
+if [[ -n "$added_lines" ]]; then
+  if hit="$(printf '%s\n' "$added_lines" | grep -En "$GENERIC_PII_REGEX" | cut -d: -f1,2 | head -n 5)" && [[ -n "$hit" ]]; then
+    err "汎用 PII パターン（ローカルパス / tailnet 形式等）を検知しました:"
+    printf '%s\n' "$hit" >&2
+    exit 1
+  fi
+
+  if [[ ! -r "$LOCAL_PII_FILE" ]]; then
+    err "固有 PII パターンファイルが存在しません（fail-closed）: $LOCAL_PII_FILE"
+    exit 1
+  fi
+  if grep -Eqv '^\s*(#|$)' "$LOCAL_PII_FILE"; then
+    if hit="$(printf '%s\n' "$added_lines" | grep -Enf <(grep -Ev '^\s*(#|$)' "$LOCAL_PII_FILE") | cut -d: -f1,2 | head -n 5)" && [[ -n "$hit" ]]; then
+      err "固有 PII パターンを検知しました（一致文字列は非表示）:"
+      printf '%s\n' "$hit" >&2
+      exit 1
+    fi
+  fi
+fi
+
+img_files="$(git diff --cached --name-only --diff-filter=ACMR | grep -Ei '\.(png|jpe?g|webp|gif|bmp)$' || true)"
+if [[ -n "$img_files" ]]; then
+  warn "画像ファイルがステージされています。OS ユーザー名・実機スペックのマスクを目視確認してください:"
+  while IFS= read -r f; do
+    printf '  - %s\n' "$f" >&2
+  done <<< "$img_files"
+fi
+
+if ! "$betterleaks_bin" git --pre-commit --staged --no-banner --redact --exit-code 1 .; then
+  err "betterleaks がステージ済み差分にシークレット候補を検知しました。誤検知は .betterleaksignore / 設定へ理由付きで登録してください。"
+  exit 1
+fi
