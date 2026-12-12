@@ -14,6 +14,7 @@ inductive Action where
   | mcpReduce
   | readOnly
   | prApproveOrMerge
+  | publicPushSanitization
   deriving Repr, DecidableEq, Inhabited
 
 /-- Unified enforcement decision derived from `(Action, Facts)`. -/
@@ -67,6 +68,8 @@ def missingFacts (a : Action) (f : Facts) : List String :=
   | .readOnly => []
   | .prApproveOrMerge =>
     if f.differentHarness then [] else ["differentHarness"]
+  | .publicPushSanitization =>
+    if f.sanitizedPassed then [] else ["sanitizedPassed"]
 
 /-- An action is allowed iff no required facts are missing. -/
 def allowed (a : Action) (f : Facts) : Bool :=
@@ -82,6 +85,7 @@ def decide (a : Action) (f : Facts) : Decision :=
       if f.repoIsPublic && !f.betterleaksPassed then .deny else .forceAsk
     | .deploy =>
       if !f.betterleaksPassed then .deny else .forceAsk
+    | .publicPushSanitization => .deny
     | _ => .forceAsk
 
 theorem allowed_iff_no_missing (a : Action) (f : Facts) :
@@ -209,6 +213,17 @@ theorem mcpAdd_without_human_not_allowed (f : Facts) :
 
 theorem prApproveOrMerge_without_different_harness_not_allowed (f : Facts) :
     f.differentHarness = false → decide .prApproveOrMerge f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem publicPushSanitization_requires_sanitized (f : Facts) :
+    allowed .publicPushSanitization f = true → f.sanitizedPassed = true := by
+  unfold allowed missingFacts
+  cases f.sanitizedPassed <;> simp
+
+theorem publicPushSanitization_unsanitized_denies (f : Facts) :
+    f.sanitizedPassed = false → decide .publicPushSanitization f = .deny := by
   intro h
   unfold decide missingFacts
   simp [h]

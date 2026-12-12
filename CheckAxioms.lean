@@ -19,3 +19,5 @@ import PolicyGuard
 #print axioms PolicyGuard.historyRewrite_without_human_not_allowed
 #print axioms PolicyGuard.mcpAdd_without_human_not_allowed
 #print axioms PolicyGuard.prApproveOrMerge_without_different_harness_not_allowed
+#print axioms PolicyGuard.publicPushSanitization_requires_sanitized
+#print axioms PolicyGuard.publicPushSanitization_unsanitized_denies

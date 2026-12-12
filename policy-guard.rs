@@ -63,7 +63,7 @@ Usage: policy-guard --action <name> [options]
 Actions:
   commitPush, forcePush, historyRewrite, deploy, externalPublish,
   destructiveDelete, secretExport, paidAction, mcpAdd, mcpReduce, readOnly,
-  prApproveOrMerge
+  prApproveOrMerge, publicPushSanitization
 
 Options:
   --action <name>          Action to evaluate (required)

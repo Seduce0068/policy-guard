@@ -15,6 +15,7 @@ private def parseAction : String → Option Action
   | "mcpReduce" => some .mcpReduce
   | "readOnly" => some .readOnly
   | "prApproveOrMerge" => some .prApproveOrMerge
+  | "publicPushSanitization" => some .publicPushSanitization
   | _ => none
 
 private def escapeJsonString (s : String) : String :=
@@ -47,7 +48,8 @@ private def usage : String :=
     [ "Usage: policy-guard-lean --action <name> [flags]"
     , "Actions:"
     , "  commitPush, forcePush, historyRewrite, deploy, externalPublish,"
-    , "  destructiveDelete, secretExport, paidAction, mcpAdd, mcpReduce, readOnly, prApproveOrMerge"
+    , "  destructiveDelete, secretExport, paidAction, mcpAdd, mcpReduce, readOnly,"
+    , "  prApproveOrMerge, publicPushSanitization"
     , "Flags:"
     , "  --public"
     , "  --betterleaks-passed"
