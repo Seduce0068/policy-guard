@@ -35,6 +35,7 @@ structure Facts where
   expectationsIntact : Bool := false
   humanApproved : Bool := false
   differentHarness : Bool := false
+  recoverable : Bool := false
   deriving Repr, DecidableEq, Inhabited
 
 /-- Returns the list of missing required fact names for `(a, f)`. -/
@@ -54,8 +55,9 @@ def missingFacts (a : Action) (f : Facts) : List String :=
     pubMissing ++ testMissing
   | .forcePush
   | .historyRewrite
+  | .destructiveDelete =>
+    if f.humanApproved || f.recoverable then [] else ["humanApproved"]
   | .externalPublish
-  | .destructiveDelete
   | .secretExport
   | .paidAction
   | .mcpAdd =>
@@ -106,10 +108,10 @@ theorem decide_allow_iff_no_missing (a : Action) (f : Facts) :
       cases f.betterleaksPassed <;> simp
     | _ => simp
 
-theorem forcePush_requires_human (f : Facts) :
-    allowed .forcePush f = true → f.humanApproved = true := by
+theorem forcePush_requires_human_or_recoverable (f : Facts) :
+    allowed .forcePush f = true → f.humanApproved = true ∨ f.recoverable = true := by
   unfold allowed missingFacts
-  cases f.humanApproved <;> simp
+  cases f.humanApproved <;> cases f.recoverable <;> simp
 
 theorem secretExport_requires_human (f : Facts) :
     allowed .secretExport f = true → f.humanApproved = true := by
@@ -121,10 +123,15 @@ theorem paidAction_requires_human (f : Facts) :
   unfold allowed missingFacts
   cases f.humanApproved <;> simp
 
-theorem destructiveDelete_requires_human (f : Facts) :
-    allowed .destructiveDelete f = true → f.humanApproved = true := by
+theorem destructiveDelete_requires_human_or_recoverable (f : Facts) :
+    allowed .destructiveDelete f = true → f.humanApproved = true ∨ f.recoverable = true := by
   unfold allowed missingFacts
-  cases f.humanApproved <;> simp
+  cases f.humanApproved <;> cases f.recoverable <;> simp
+
+theorem historyRewrite_requires_human_or_recoverable (f : Facts) :
+    allowed .historyRewrite f = true → f.humanApproved = true ∨ f.recoverable = true := by
+  unfold allowed missingFacts
+  cases f.humanApproved <;> cases f.recoverable <;> simp
 
 theorem public_commitPush_requires_hygiene (f : Facts) :
     f.repoIsPublic = true → allowed .commitPush f = true →
@@ -169,14 +176,38 @@ theorem deploy_no_betterleaks_denies (f : Facts) :
   unfold decide missingFacts
   cases f.testsPassed <;> simp [hbl]
 
-theorem forcePush_without_human_not_allowed (f : Facts) :
-    f.humanApproved = false → decide .forcePush f ≠ .allow := by
+theorem forcePush_without_human_or_recoverable_not_allowed (f : Facts) :
+    f.humanApproved = false → f.recoverable = false → decide .forcePush f ≠ .allow := by
+  intro h1 h2
+  unfold decide missingFacts
+  simp [h1, h2]
+
+theorem destructiveDelete_without_human_or_recoverable_not_allowed (f : Facts) :
+    f.humanApproved = false → f.recoverable = false → decide .destructiveDelete f ≠ .allow := by
+  intro h1 h2
+  unfold decide missingFacts
+  simp [h1, h2]
+
+theorem historyRewrite_without_human_or_recoverable_not_allowed (f : Facts) :
+    f.humanApproved = false → f.recoverable = false → decide .historyRewrite f ≠ .allow := by
+  intro h1 h2
+  unfold decide missingFacts
+  simp [h1, h2]
+
+theorem recoverable_forcePush_allows (f : Facts) :
+    f.recoverable = true → decide .forcePush f = .allow := by
   intro h
   unfold decide missingFacts
   simp [h]
 
-theorem destructiveDelete_without_human_not_allowed (f : Facts) :
-    f.humanApproved = false → decide .destructiveDelete f ≠ .allow := by
+theorem recoverable_destructiveDelete_allows (f : Facts) :
+    f.recoverable = true → decide .destructiveDelete f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem recoverable_historyRewrite_allows (f : Facts) :
+    f.recoverable = true → decide .historyRewrite f = .allow := by
   intro h
   unfold decide missingFacts
   simp [h]
@@ -195,12 +226,6 @@ theorem paidAction_without_human_not_allowed (f : Facts) :
 
 theorem externalPublish_without_human_not_allowed (f : Facts) :
     f.humanApproved = false → decide .externalPublish f ≠ .allow := by
-  intro h
-  unfold decide missingFacts
-  simp [h]
-
-theorem historyRewrite_without_human_not_allowed (f : Facts) :
-    f.humanApproved = false → decide .historyRewrite f ≠ .allow := by
   intro h
   unfold decide missingFacts
   simp [h]

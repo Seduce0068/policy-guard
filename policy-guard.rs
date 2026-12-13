@@ -36,6 +36,7 @@ struct CliConfig {
     expectations_intact: bool,
     human_approved: bool,
     different_harness: bool,
+    recoverable: bool,
     executor_harness: Option<String>,
     pr_author_harness: Option<String>,
     help: bool,
@@ -52,6 +53,7 @@ struct CollectedFacts {
     expectations_intact: bool,
     human_approved: bool,
     different_harness: bool,
+    recoverable: bool,
     notes: Vec<String>,
 }
 
@@ -78,6 +80,7 @@ Options:
   --expectations-intact    Assert test expectations/assertions were not weakened
   --human-approved         Assert explicit human approval is present
   --different-harness      Assert executor and PR author harnesses differ
+  --recoverable            Assert action was verified as mechanically recoverable
   --executor-harness <name>  Executing harness name (e.g. dsh, opencode, agy)
   --pr-author-harness <name> PR author harness name (e.g. gemini)
   -h, --help               Show this help message"
@@ -123,6 +126,7 @@ where
             "--expectations-intact" => cfg.expectations_intact = true,
             "--human-approved" => cfg.human_approved = true,
             "--different-harness" => cfg.different_harness = true,
+            "--recoverable" => cfg.recoverable = true,
             "--executor-harness" => {
                 let val = iter
                     .next()
@@ -732,6 +736,7 @@ fn run() -> Result<i32, String> {
         expectations_intact: cfg.expectations_intact,
         human_approved: cfg.human_approved,
         different_harness: resolve_different_harness(&cfg),
+        recoverable: cfg.recoverable,
         notes: Vec::new(),
     };
 
@@ -780,6 +785,9 @@ fn run() -> Result<i32, String> {
     if facts.different_harness {
         cmd.arg("--different-harness");
     }
+    if facts.recoverable {
+        cmd.arg("--recoverable");
+    }
 
     let lean_start = Instant::now();
     let output = cmd
@@ -816,7 +824,7 @@ fn run() -> Result<i32, String> {
         .join(",");
 
     println!(
-        "{{\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{},\"different_harness\":{}}},\"notes\":[{}]}}",
+        "{{\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{},\"different_harness\":{},\"recoverable\":{}}},\"notes\":[{}]}}",
         is_allowed,
         missing_json,
         escape_json(action),
@@ -831,6 +839,7 @@ fn run() -> Result<i32, String> {
         facts.expectations_intact,
         facts.human_approved,
         facts.different_harness,
+        facts.recoverable,
         notes_json
     );
 

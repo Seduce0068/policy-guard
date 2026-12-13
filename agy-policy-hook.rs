@@ -1217,6 +1217,305 @@ fn check_public_push_sanitization(repo: &Path) -> Option<HookDecision> {
     None
 }
 
+
+fn has_unsafe_path_syntax(target: &str) -> bool {
+    target.is_empty()
+        || target == "/"
+        || target == "."
+        || target == ".."
+        || target.contains('*')
+        || target.contains('?')
+        || target.contains('[')
+        || target.contains('$')
+        || target.contains('`')
+        || target.contains('~')
+        || target.split('/').any(|comp| comp == "..")
+}
+
+fn is_reproducible_build_dir_name(name: &str) -> bool {
+    matches!(
+        name,
+        "target"
+            | "node_modules"
+            | ".next"
+            | "dist"
+            | "build"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".cache"
+            | ".lake"
+    )
+}
+
+fn git_stdout(repo: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let raw = git_stdout(dir, &["rev-parse", "--show-toplevel"])?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn is_single_delete_target_recoverable(target: &str, cwd: &Path) -> bool {
+    if is_safe_tmp_target(target) {
+        return true;
+    }
+    if has_unsafe_path_syntax(target) {
+        return false;
+    }
+    let abs = if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        cwd.join(target)
+    };
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+        && abs == Path::new(&home)
+    {
+        return false;
+    }
+    let Some(parent) = abs.parent() else {
+        return false;
+    };
+    if !parent.is_dir() {
+        return false;
+    }
+    let Some(repo_root) = git_toplevel(parent) else {
+        return false;
+    };
+    if abs == repo_root {
+        return false;
+    }
+    let canonical_root = fs::canonicalize(&repo_root).unwrap_or(repo_root);
+    let canonical_parent = match fs::canonicalize(parent) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let Some(file_name) = abs.file_name() else {
+        return false;
+    };
+    let normalized_abs = canonical_parent.join(file_name);
+    let Ok(rel) = normalized_abs.strip_prefix(&canonical_root) else {
+        return false;
+    };
+    let Some(rel_str) = rel.to_str() else {
+        return false;
+    };
+    if rel_str.is_empty() {
+        return false;
+    }
+    // Reject symlinks in the build-dir shortcut and ensure no tracked files exist inside.
+    let is_symlink = fs::symlink_metadata(&normalized_abs)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_symlink
+        && let Some(name) = file_name.to_str()
+        && is_reproducible_build_dir_name(name)
+    {
+        let tracked_in_build = git_stdout(&canonical_root, &["ls-files", "--", rel_str]);
+        if tracked_in_build.is_some_and(|s| s.trim().is_empty()) {
+            return true;
+        }
+    }
+    if git_stdout(&canonical_root, &["rev-parse", "--verify", "HEAD"]).is_none() {
+        return false;
+    }
+    // Must be tracked in git AND have zero modified/staged/untracked files under it.
+    let tracked = git_stdout(&canonical_root, &["ls-files", "--error-unmatch", "--", rel_str]);
+    if tracked.is_none() {
+        return false;
+    }
+    let Some(status) = git_stdout(
+        &canonical_root,
+        &["status", "--porcelain", "--untracked-files=all", "--", rel_str],
+    ) else {
+        return false;
+    };
+    status.trim().is_empty()
+}
+
+fn is_destructive_delete_recoverable(tokens: &[String], cwd: &Path) -> bool {
+    if tokens.is_empty() || basename(&tokens[0]) != "rm" {
+        return false;
+    }
+    let mut targets: Vec<&str> = Vec::new();
+    let mut double_dash = false;
+    for a in &tokens[1..] {
+        if !double_dash && a == "--" {
+            double_dash = true;
+            continue;
+        }
+        if !double_dash && a.starts_with('-') && a != "-" {
+            continue;
+        }
+        targets.push(a.as_str());
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    targets
+        .iter()
+        .all(|t| is_single_delete_target_recoverable(t, cwd))
+}
+
+fn is_reflog_enabled(repo: &Path) -> bool {
+    match git_stdout(repo, &["config", "--get", "core.logAllRefUpdates"]) {
+        Some(v) => {
+            let low = v.trim().to_ascii_lowercase();
+            low != "false" && low != "never" && low != "0"
+        }
+        None => true, // git default for non-bare repositories is true
+    }
+}
+
+fn is_history_rewrite_recoverable(tokens: &[String], cwd: &Path) -> bool {
+    if tokens.is_empty() || basename(&tokens[0]) != "git" {
+        return false;
+    }
+    let (Some(subcmd), _sub_start, repo_override) = parse_git_subcommand(&tokens[1..]) else {
+        return false;
+    };
+    let repo = resolve_repo_path(cwd, repo_override.as_ref());
+    if !repo.is_dir() {
+        return false;
+    }
+    if git_stdout(&repo, &["rev-parse", "--verify", "HEAD"]).is_none() {
+        return false;
+    }
+    if !is_reflog_enabled(&repo) {
+        return false;
+    }
+    match subcmd {
+        // filter-repo / filter-branch / tag -f remain fail-closed (require human approval)
+        "filter-repo" | "filter-branch" | "tag" => false,
+        "commit" => {
+            // `git commit --amend`: previous HEAD stays in reflog; staged edits are preserved.
+            true
+        }
+        "reset" | "rebase" => {
+            // Require clean tracked working tree so uncommitted tracked changes cannot be lost.
+            let Some(status) = git_stdout(&repo, &["status", "--porcelain", "--untracked-files=no"])
+            else {
+                return false;
+            };
+            status.trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn is_protected_branch_name(branch: &str) -> bool {
+    let b = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    b.is_empty()
+        || b == "HEAD"
+        || matches!(
+            b,
+            "main" | "master" | "dev" | "develop" | "production" | "prod"
+        )
+        || b.starts_with("release/")
+}
+
+fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
+    if tokens.is_empty() || basename(&tokens[0]) != "git" {
+        return false;
+    }
+    let (Some("push"), sub_start, repo_override) = parse_git_subcommand(&tokens[1..]) else {
+        return false;
+    };
+    let sub_args = &tokens[1 + sub_start..];
+    let mut has_lease = false;
+    let mut has_unsafe_force = false;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut double_dash = false;
+    let mut skip_next = false;
+
+    for a in sub_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !double_dash && a == "--" {
+            double_dash = true;
+            continue;
+        }
+        if !double_dash && a.starts_with('-') {
+            if a == "--force-with-lease"
+                || a.starts_with("--force-with-lease=")
+                || a == "--force-if-includes"
+            {
+                has_lease = true;
+            } else if a == "--force" || short_opt_contains(a, 'f') {
+                has_unsafe_force = true;
+            } else if matches!(a.as_str(), "--repo" | "-o" | "--push-option" | "--receive-pack" | "--exec") {
+                skip_next = true;
+            }
+        } else {
+            if a.starts_with('+') {
+                has_unsafe_force = true;
+            }
+            positional.push(a.as_str());
+        }
+    }
+
+    if !has_lease || has_unsafe_force {
+        return false;
+    }
+
+    let repo = resolve_repo_path(cwd, repo_override.as_ref());
+    if !repo.is_dir() {
+        return false;
+    }
+
+    let remote = positional.first().copied().unwrap_or("origin");
+    if positional.len() > 2 {
+        return false;
+    }
+
+    let target_branch = if let Some(refspec) = positional.get(1) {
+        let dest = match refspec.split_once(':') {
+            Some((_, rhs)) => rhs,
+            None => *refspec,
+        };
+        if dest.is_empty() || dest == "HEAD" {
+            let Some(cur) = git_stdout(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]) else {
+                return false;
+            };
+            cur.trim().to_string()
+        } else {
+            dest.strip_prefix("refs/heads/").unwrap_or(dest).to_string()
+        }
+    } else {
+        let Some(cur) = git_stdout(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]) else {
+            return false;
+        };
+        cur.trim().to_string()
+    };
+
+    if is_protected_branch_name(&target_branch) {
+        return false;
+    }
+
+    // Require local remote-tracking ref so old remote tip is preserved locally.
+    let tracking_ref = format!("refs/remotes/{remote}/{target_branch}");
+    git_stdout(&repo, &["rev-parse", "--verify", &tracking_ref]).is_some()
+}
+
 fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecision {
     let mut best = HookDecision::allow();
     let mut current_cwd = initial_cwd.to_path_buf();
@@ -1257,21 +1556,49 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
 
         for act in classify_command(stripped) {
             let dec = match act {
-                MatchedAction::ForcePush => eval_lean_decision(
-                    "forcePush",
-                    &[],
-                    "[policy-guard/Lean4] 【確認要】リモート履歴の強制作成・上書き（forcePush）: リモートブランチの履歴を書き換える操作です。対象ブランチと差分を確認してから許可してください",
-                ),
-                MatchedAction::HistoryRewrite => eval_lean_decision(
-                    "historyRewrite",
-                    &[],
-                    "[policy-guard/Lean4] 【確認要】ローカル履歴の書き換え・強制リセット（historyRewrite）: 未保存変更や未プッシュのコミットが消える可能性があります。事前確認の根拠を見てから許可してください",
-                ),
-                MatchedAction::DestructiveDelete => eval_lean_decision(
-                    "destructiveDelete",
-                    &[],
-                    "[policy-guard/Lean4] 【確認要】/tmp 外での破壊的削除（destructiveDelete）: 削除対象が復元不能になる可能性があります。対象パスを確認してから許可してください",
-                ),
+                MatchedAction::ForcePush => {
+                    let repo_override = parse_git_subcommand(&stripped[1..]).2;
+                    let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
+                    if let Some(san_dec) = check_public_push_sanitization(&repo) {
+                        san_dec
+                    } else {
+                        let flags: &[&str] = if is_force_push_recoverable(stripped, &current_cwd) {
+                            &["--recoverable"]
+                        } else {
+                            &[]
+                        };
+                        eval_lean_decision(
+                            "forcePush",
+                            flags,
+                            "[policy-guard/Lean4] 【確認要】リモート履歴の強制作成・上書き（forcePush）: リモートブランチの履歴を書き換える操作です。対象ブランチと差分を確認してから許可してください",
+                        )
+                    }
+                }
+                MatchedAction::HistoryRewrite => {
+                    let flags: &[&str] = if is_history_rewrite_recoverable(stripped, &current_cwd) {
+                        &["--recoverable"]
+                    } else {
+                        &[]
+                    };
+                    eval_lean_decision(
+                        "historyRewrite",
+                        flags,
+                        "[policy-guard/Lean4] 【確認要】ローカル履歴の書き換え・強制リセット（historyRewrite）: 未保存変更や未プッシュのコミットが消える可能性があります。事前確認の根拠を見てから許可してください",
+                    )
+                }
+                MatchedAction::DestructiveDelete => {
+                    let flags: &[&str] =
+                        if is_destructive_delete_recoverable(stripped, &current_cwd) {
+                            &["--recoverable"]
+                        } else {
+                            &[]
+                        };
+                    eval_lean_decision(
+                        "destructiveDelete",
+                        flags,
+                        "[policy-guard/Lean4] 【確認要】/tmp 外での破壊的削除（destructiveDelete）: 削除対象が復元不能になる可能性があります。対象パスを確認してから許可してください",
+                    )
+                }
                 MatchedAction::ExternalPublish => eval_lean_decision(
                     "externalPublish",
                     &[],
@@ -1680,6 +2007,125 @@ mod tests {
         let dec = check_git_commit_secrets_with(&repo, None).expect("must be fail-closed");
         assert_eq!(dec.kind, DecisionKind::ForceAsk);
         assert!(dec.reason.contains("diff --cached"));
+        let _ = fs::remove_dir_all(&repo);
+    }
+    fn init_temp_git_repo(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "agy-hook-rec-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        assert!(Command::new("git").args(["init", "-b", "feat/test"]).current_dir(&dir).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.name", "Test"]).current_dir(&dir).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.email", "test@example.com"]).current_dir(&dir).status().unwrap().success());
+        fs::create_dir_all(dir.join("tracked")).unwrap();
+        fs::write(dir.join("tracked/a.txt"), "hello
+").unwrap();
+        assert!(Command::new("git").args(["add", "."]).current_dir(&dir).status().unwrap().success());
+        assert!(Command::new("git").args(["commit", "-m", "init"]).current_dir(&dir).status().unwrap().success());
+        dir
+    }
+
+    #[test]
+    fn destructive_delete_recoverability_is_strict() {
+        let repo = init_temp_git_repo("del");
+        let rm_tracked = vec!["rm".into(), "-rf".into(), "tracked".into()];
+        assert!(is_destructive_delete_recoverable(&rm_tracked, &repo));
+
+        // Untracked file inside tracked dir makes it non-recoverable
+        fs::write(repo.join("tracked/untracked.txt"), "new
+").unwrap();
+        assert!(!is_destructive_delete_recoverable(&rm_tracked, &repo));
+        fs::remove_file(repo.join("tracked/untracked.txt")).unwrap();
+
+        // Build artifact dir inside git repo is recoverable
+        fs::create_dir_all(repo.join("target")).unwrap();
+        let rm_target = vec!["rm".into(), "-rf".into(), "target".into()];
+        assert!(is_destructive_delete_recoverable(&rm_target, &repo));
+
+        // Globs, dotdot, and root are never recoverable
+        assert!(!is_destructive_delete_recoverable(&["rm".into(), "-rf".into(), "tracked/*".into()], &repo));
+        assert!(!is_destructive_delete_recoverable(&["rm".into(), "-rf".into(), "../foo".into()], &repo));
+        assert!(!is_destructive_delete_recoverable(&["rm".into(), "-rf".into(), "/".into()], &repo));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn history_rewrite_recoverability_checks_clean_tree() {
+        let repo = init_temp_git_repo("hist");
+        let reset = vec!["git".into(), "reset".into(), "--hard".into(), "HEAD".into()];
+        assert!(is_history_rewrite_recoverable(&reset, &repo));
+
+        // Dirty tracked file makes reset --hard non-recoverable
+        fs::write(repo.join("tracked/a.txt"), "dirty
+").unwrap();
+        assert!(!is_history_rewrite_recoverable(&reset, &repo));
+        fs::write(repo.join("tracked/a.txt"), "hello
+").unwrap();
+
+        // filter-repo and tag -f remain non-recoverable
+        assert!(!is_history_rewrite_recoverable(&["git".into(), "filter-repo".into()], &repo));
+        assert!(!is_history_rewrite_recoverable(&["git".into(), "tag".into(), "-f".into(), "v1".into()], &repo));
+
+        // commit --amend is recoverable via reflog
+        assert!(is_history_rewrite_recoverable(&["git".into(), "commit".into(), "--amend".into()], &repo));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn force_push_recoverability_requires_lease_non_protected_and_tracking_ref() {
+        let repo = init_temp_git_repo("fpush");
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim();
+
+        // Without remote tracking ref -> false
+        let lease_cmd = vec![
+            "git".into(),
+            "push".into(),
+            "--force-with-lease".into(),
+            "origin".into(),
+            "feat/test".into(),
+        ];
+        assert!(!is_force_push_recoverable(&lease_cmd, &repo));
+
+        // Create local remote tracking ref refs/remotes/origin/feat/test
+        assert!(Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/feat/test", head])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(is_force_push_recoverable(&lease_cmd, &repo));
+
+        // Plain --force or -f is never recoverable
+        let plain_force = vec![
+            "git".into(),
+            "push".into(),
+            "--force".into(),
+            "origin".into(),
+            "feat/test".into(),
+        ];
+        assert!(!is_force_push_recoverable(&plain_force, &repo));
+
+        // Protected branches are never recoverable even with lease + tracking ref
+        assert!(Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/main", head])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let lease_main = vec![
+            "git".into(),
+            "push".into(),
+            "--force-with-lease".into(),
+            "origin".into(),
+            "main".into(),
+        ];
+        assert!(!is_force_push_recoverable(&lease_main, &repo));
+
         let _ = fs::remove_dir_all(&repo);
     }
 }
