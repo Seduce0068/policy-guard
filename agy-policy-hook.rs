@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -594,6 +595,34 @@ fn short_opt_contains(arg: &str, ch: char) -> bool {
     arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 && arg[1..].contains(ch)
 }
 
+fn short_opt_has_flag(arg: &str, target: char, short_value_opts: &[char]) -> bool {
+    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() < 2 {
+        return false;
+    }
+    for ch in arg[1..].chars() {
+        if ch == target {
+            return true;
+        }
+        if short_value_opts.contains(&ch) {
+            return false;
+        }
+    }
+    false
+}
+
+fn short_opt_consumes_next_arg(arg: &str, short_value_opts: &[char]) -> bool {
+    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() < 2 {
+        return false;
+    }
+    let chars: Vec<char> = arg[1..].chars().collect();
+    for (idx, ch) in chars.iter().enumerate() {
+        if short_value_opts.contains(ch) {
+            return idx + 1 == chars.len();
+        }
+    }
+    false
+}
+
 fn is_safe_tmp_target(target: &str) -> bool {
     if !target.starts_with("/tmp/") {
         return false;
@@ -611,7 +640,10 @@ enum MatchedAction {
     HistoryRewrite,
     DestructiveDelete,
     ExternalPublish,
-    GitCommit { repo_override: Option<PathBuf> },
+    GitCommit {
+        repo_override: Option<PathBuf>,
+        include_worktree: bool,
+    },
     GitPublicPushCheck { repo_override: Option<PathBuf> },
 }
 
@@ -677,16 +709,99 @@ fn parse_git_subcommand(args: &[String]) -> (Option<&str>, usize, Option<PathBuf
     (None, i, repo_override)
 }
 
-fn has_help_flag(args: &[String]) -> bool {
+fn has_help_flag_with_value_opts(
+    args: &[String],
+    long_value_opts: &[&str],
+    short_value_opts: &[char],
+) -> bool {
+    let mut skip_next = false;
     for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if a == "--" {
             break;
         }
         if a == "--help" || a == "-h" {
             return true;
         }
+        if long_value_opts.contains(&a.as_str())
+            || short_opt_consumes_next_arg(a, short_value_opts)
+        {
+            skip_next = true;
+        }
     }
     false
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    has_help_flag_with_value_opts(args, &[], &[])
+}
+
+fn git_subcmd_value_opts(subcmd: &str) -> (&'static [&'static str], &'static [char]) {
+    match subcmd {
+        "commit" => (
+            &[
+                "--message",
+                "--file",
+                "--reedit-message",
+                "--reuse-message",
+                "--template",
+                "--fixup",
+                "--squash",
+                "--author",
+                "--date",
+                "--cleanup",
+                "--trailer",
+                "--pathspec-from-file",
+            ],
+            &['m', 'F', 'c', 'C', 't'],
+        ),
+        "push" => (
+            &["--repo", "--push-option", "--receive-pack", "--exec"],
+            &['o'],
+        ),
+        "tag" => (
+            &[
+                "--message",
+                "--file",
+                "--local-user",
+                "--cleanup",
+                "--points-at",
+                "--sort",
+                "--format",
+            ],
+            &['m', 'F', 'u'],
+        ),
+        "rebase" => (
+            &[
+                "--onto",
+                "--strategy",
+                "--strategy-option",
+                "--exec",
+                "--empty",
+            ],
+            &['s', 'X', 'x'],
+        ),
+        "reset" => (&["--pathspec-from-file"], &[]),
+        "filter-repo" | "filter-branch" => (
+            &[
+                "--path",
+                "--path-rename",
+                "--subdirectory-filter",
+                "--msg-filter",
+                "--tree-filter",
+                "--index-filter",
+                "--env-filter",
+                "--commit-filter",
+                "--tag-name-filter",
+                "--parent-filter",
+            ],
+            &[],
+        ),
+        _ => (&[], &[]),
+    }
 }
 
 fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
@@ -703,7 +818,8 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                 return actions;
             };
             let sub_args = &rest[sub_start..];
-            if has_help_flag(sub_args) {
+            let (long_val_opts, short_val_opts) = git_subcmd_value_opts(subcmd);
+            if has_help_flag_with_value_opts(sub_args, long_val_opts, short_val_opts) {
                 return actions;
             }
             match subcmd {
@@ -712,7 +828,12 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                     let mut is_dry_run = false;
                     let mut is_delete = false;
                     let mut double_dash = false;
+                    let mut skip_next = false;
                     for a in sub_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
                         if !double_dash && a == "--" {
                             double_dash = true;
                             continue;
@@ -722,21 +843,30 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                                 || a == "--force-with-lease"
                                 || a.starts_with("--force-with-lease=")
                                 || a == "--force-if-includes"
-                                || short_opt_contains(a, 'f')
+                                || short_opt_has_flag(a, 'f', short_val_opts)
                             {
                                 is_force = true;
-                            } else if a == "--dry-run" || short_opt_contains(a, 'n') {
+                            }
+                            if a == "--dry-run" || short_opt_has_flag(a, 'n', short_val_opts) {
                                 is_dry_run = true;
-                            } else if a == "--delete" || short_opt_contains(a, 'd') {
+                            }
+                            if a == "--delete" || short_opt_has_flag(a, 'd', short_val_opts) {
                                 is_delete = true;
+                            }
+                            if long_val_opts.contains(&a.as_str())
+                                || short_opt_consumes_next_arg(a, short_val_opts)
+                            {
+                                skip_next = true;
                             }
                         } else if a.starts_with('+') && a.len() > 1 {
                             is_force = true;
+                        } else if a.starts_with(':') && a.len() > 1 {
+                            is_delete = true;
                         }
                     }
-                    if is_force {
+                    if is_force || (is_delete && !is_dry_run) {
                         actions.push(MatchedAction::ForcePush);
-                    } else if !is_dry_run && !is_delete {
+                    } else if !is_dry_run {
                         actions.push(MatchedAction::GitPublicPushCheck { repo_override });
                     }
                 }
@@ -784,17 +914,42 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                 }
                 "commit" => {
                     let mut amend = false;
+                    let mut include_worktree = false;
                     let mut double_dash = false;
+                    let mut skip_next = false;
                     for a in sub_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
                         if !double_dash && a == "--" {
                             double_dash = true;
                             continue;
                         }
-                        if !double_dash && a == "--amend" {
-                            amend = true;
+                        if !double_dash && a.starts_with('-') {
+                            if a == "--amend" {
+                                amend = true;
+                            }
+                            if a == "--all"
+                                || short_opt_has_flag(a, 'a', short_val_opts)
+                                || a == "--pathspec-from-file"
+                                || a.starts_with("--pathspec-from-file=")
+                            {
+                                include_worktree = true;
+                            }
+                            if long_val_opts.contains(&a.as_str())
+                                || short_opt_consumes_next_arg(a, short_val_opts)
+                            {
+                                skip_next = true;
+                            }
+                        } else {
+                            include_worktree = true;
                         }
                     }
-                    actions.push(MatchedAction::GitCommit { repo_override });
+                    actions.push(MatchedAction::GitCommit {
+                        repo_override,
+                        include_worktree,
+                    });
                     if amend {
                         actions.push(MatchedAction::HistoryRewrite);
                     }
@@ -857,7 +1012,25 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
             }
         }
         "gh" => {
-            if has_help_flag(rest) {
+            if has_help_flag_with_value_opts(
+                rest,
+                &[
+                    "--desc",
+                    "--filename",
+                    "--title",
+                    "--description",
+                    "--homepage",
+                    "--visibility",
+                    "--repo",
+                    "--source",
+                    "--remote",
+                    "--team",
+                    "--template",
+                    "--license",
+                    "--gitignore",
+                ],
+                &['d', 'f', 't', 'R'],
+            ) {
                 return actions;
             }
             let pos: Vec<&str> = rest
@@ -1042,11 +1215,75 @@ fn resolve_repo_path(effective_cwd: &Path, override_opt: Option<&PathBuf>) -> Pa
     }
 }
 
-fn check_git_commit_secrets(repo: &Path) -> Option<HookDecision> {
-    check_git_commit_secrets_with(repo, resolve_betterleaks_bin().as_deref())
+fn resolve_betterleaks_config(repo: &Path) -> Option<PathBuf> {
+    for name in [".betterleaks.toml", ".gitleaks.toml"] {
+        let candidate = repo.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
-fn check_git_commit_secrets_with(repo: &Path, bl_bin: Option<&Path>) -> Option<HookDecision> {
+fn build_betterleaks_args(repo: &Path, cfg: Option<&Path>, staged: bool) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![OsString::from("git")];
+    if staged {
+        args.push(OsString::from("--staged"));
+    }
+    args.extend([
+        OsString::from("--pre-commit"),
+        OsString::from("--no-banner"),
+        OsString::from("--log-level"),
+        OsString::from("error"),
+        OsString::from("--exit-code"),
+        OsString::from("1"),
+    ]);
+    if let Some(cfg_path) = cfg {
+        args.push(OsString::from("--config"));
+        args.push(cfg_path.as_os_str().to_os_string());
+    }
+    args.push(OsString::from("-i"));
+    args.push(repo.as_os_str().to_os_string());
+    args.push(OsString::from("."));
+    args
+}
+
+fn run_betterleaks_scan(
+    bl_bin: &Path,
+    repo: &Path,
+    cfg: Option<&Path>,
+    staged: bool,
+) -> Option<HookDecision> {
+    let label = if staged { "staged" } else { "unstaged" };
+    let mut cmd = Command::new(bl_bin);
+    cmd.current_dir(repo)
+        .args(build_betterleaks_args(repo, cfg, staged));
+    match run_with_timeout(&mut cmd, Duration::from_secs(10)) {
+        Ok(out) if out.status.success() => None,
+        Ok(_) => Some(eval_lean_decision(
+            "commitPush",
+            &["--public"],
+            &format!(
+                "[policy-guard/Lean4] betterleaks detected potential secret(s) in {label} changes"
+            ),
+        )),
+        Err(err) => Some(eval_lean_decision(
+            "commitPush",
+            &["--public"],
+            &format!("[policy-guard/Lean4] betterleaks {label} scan aborted ({err})"),
+        )),
+    }
+}
+
+fn check_git_commit_secrets(repo: &Path, include_worktree: bool) -> Option<HookDecision> {
+    check_git_commit_secrets_with(repo, resolve_betterleaks_bin().as_deref(), include_worktree)
+}
+
+fn check_git_commit_secrets_with(
+    repo: &Path,
+    bl_bin: Option<&Path>,
+    include_worktree: bool,
+) -> Option<HookDecision> {
     let inside = match Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -1079,56 +1316,69 @@ fn check_git_commit_secrets_with(repo: &Path, bl_bin: Option<&Path>) -> Option<H
             )));
         }
     };
-    match diff_cached.status.code() {
-        Some(0) => return None,
-        Some(1) => {}
+    let staged_changed = match diff_cached.status.code() {
+        Some(0) => false,
+        Some(1) => true,
         other => {
             return Some(HookDecision::force_ask(format!(
                 "[policy-guard/Lean4] git diff --cached が異常終了しました (exit {other:?}); ステージ済みシークレット検査が不能です (fail-closed)"
             )));
         }
+    };
+
+    let unstaged_changed = if include_worktree {
+        let diff_wt = match Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["diff", "--quiet"])
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                return Some(HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] git diff を実行できません ({err}); (fail-closed)"
+                )));
+            }
+        };
+        match diff_wt.status.code() {
+            Some(0) => false,
+            Some(1) => true,
+            other => {
+                return Some(HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] git diff が異常終了しました (exit {other:?}); 作業ツリーシークレット検査が不能です (fail-closed)"
+                )));
+            }
+        }
+    } else {
+        false
+    };
+
+    if !staged_changed && !unstaged_changed {
+        return None;
     }
 
     let Some(bl_bin) = bl_bin else {
         return Some(HookDecision::force_ask(
-            "[policy-guard/Lean4] betterleaks binary not found; staged secret scan skipped (fail-closed)",
+            "[policy-guard/Lean4] betterleaks binary not found; commit secret scan skipped (fail-closed)",
         ));
     };
 
-    let mut cmd = Command::new(bl_bin);
-    cmd.current_dir(repo).args([
-        "git",
-        "--staged",
-        "--pre-commit",
-        "--no-banner",
-        "--log-level",
-        "error",
-        "--exit-code",
-        "1",
-    ]);
-    let cfg_path = repo.join(".betterleaks.toml");
-    if cfg_path.is_file() {
-        cmd.arg("--config").arg(&cfg_path);
+    let cfg = resolve_betterleaks_config(repo);
+    if staged_changed
+        && let Some(dec) = run_betterleaks_scan(bl_bin, repo, cfg.as_deref(), true)
+    {
+        return Some(dec);
     }
-    cmd.arg(".");
-
-    match run_with_timeout(&mut cmd, Duration::from_secs(10)) {
-        Ok(out) if out.status.success() => None,
-        Ok(_) => Some(eval_lean_decision(
-            "commitPush",
-            &["--public"],
-            "[policy-guard/Lean4] betterleaks detected potential secret(s) in staged changes",
-        )),
-        Err(err) => Some(eval_lean_decision(
-            "commitPush",
-            &["--public"],
-            &format!("[policy-guard/Lean4] betterleaks staged scan aborted ({err})"),
-        )),
+    if unstaged_changed
+        && let Some(dec) = run_betterleaks_scan(bl_bin, repo, cfg.as_deref(), false)
+    {
+        return Some(dec);
     }
+    None
 }
 
 fn is_public_repo(repo: &Path) -> bool {
-    if repo.join(".betterleaks.toml").is_file() {
+    if resolve_betterleaks_config(repo).is_some() {
         return true;
     }
     if let Ok(out) = Command::new("git")
@@ -1167,22 +1417,44 @@ fn escalate_public_push_decision(dec: HookDecision) -> HookDecision {
 }
 
 fn check_public_push_sanitization(repo: &Path) -> Option<HookDecision> {
-    let inside = Command::new("git")
+    check_public_push_sanitization_with(repo, home_dir().as_deref())
+}
+
+fn check_public_push_sanitization_with(
+    repo: &Path,
+    home: Option<&Path>,
+) -> Option<HookDecision> {
+    let inside = match Command::new("git")
         .arg("-C")
         .arg(repo)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(err) => {
+            return Some(HookDecision::force_ask(format!(
+                "[policy-guard/Lean4] git を実行できません ({err}); public push サニタイズ検査が不能です (fail-closed)"
+            )));
+        }
+    };
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-        return None;
+        return Some(HookDecision::force_ask(
+            "[policy-guard/Lean4] git work tree を確認できません; public push サニタイズ検査が不能です (fail-closed)",
+        ));
     }
     if !is_public_repo(repo) {
         return None;
     }
-    let home = home_dir()?;
+    let Some(home) = home else {
+        return Some(HookDecision::force_ask(
+            "[policy-guard/Lean4] HOME ディレクトリを特定できません; public push サニタイズ検査が不能です (fail-closed)",
+        ));
+    };
     let home_trimmed = home.to_string_lossy().trim_end_matches('/').to_string();
     if home_trimmed.is_empty() || home_trimmed == "/" {
-        return None;
+        return Some(HookDecision::force_ask(
+            "[policy-guard/Lean4] HOME パスが不正です; public push サニタイズ検査が不能です (fail-closed)",
+        ));
     }
 
     let diff_out = Command::new("git")
@@ -1194,14 +1466,23 @@ fn check_public_push_sanitization(repo: &Path) -> Option<HookDecision> {
     let diff_text = match diff_out {
         Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => {
-            let show_out = Command::new("git")
+            let show_out = match Command::new("git")
                 .arg("-C")
                 .arg(repo)
                 .args(["show", "--no-color", "HEAD"])
                 .output()
-                .ok()?;
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    return Some(HookDecision::force_ask(format!(
+                        "[policy-guard/Lean4] git show HEAD を実行できません ({err}); public push サニタイズ検査が不能です (fail-closed)"
+                    )));
+                }
+            };
             if !show_out.status.success() {
-                return None;
+                return Some(HookDecision::force_ask(
+                    "[policy-guard/Lean4] push 差分を取得できません; public push サニタイズ検査が不能です (fail-closed)",
+                ));
             }
             String::from_utf8_lossy(&show_out.stdout).into_owned()
         }
@@ -1343,7 +1624,14 @@ fn is_single_delete_target_recoverable(target: &str, cwd: &Path) -> bool {
     }
     let Some(status) = git_stdout(
         &canonical_root,
-        &["status", "--porcelain", "--untracked-files=all", "--", rel_str],
+        &[
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=all",
+            "--",
+            rel_str,
+        ],
     ) else {
         return false;
     };
@@ -1455,18 +1743,25 @@ fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
             continue;
         }
         if !double_dash && a.starts_with('-') {
-            if a == "--force-with-lease"
-                || a.starts_with("--force-with-lease=")
-                || a == "--force-if-includes"
-            {
+            if a == "--force-with-lease" || a.starts_with("--force-with-lease=") {
                 has_lease = true;
-            } else if a == "--force" || short_opt_contains(a, 'f') {
+            }
+            if a == "--force"
+                || short_opt_has_flag(a, 'f', &['o'])
+                || a == "--delete"
+                || short_opt_has_flag(a, 'd', &['o'])
+            {
                 has_unsafe_force = true;
-            } else if matches!(a.as_str(), "--repo" | "-o" | "--push-option" | "--receive-pack" | "--exec") {
+            }
+            if matches!(
+                a.as_str(),
+                "--repo" | "--push-option" | "--receive-pack" | "--exec"
+            ) || short_opt_consumes_next_arg(a, &['o'])
+            {
                 skip_next = true;
             }
         } else {
-            if a.starts_with('+') {
+            if a.starts_with('+') || a.starts_with(':') {
                 has_unsafe_force = true;
             }
             positional.push(a.as_str());
@@ -1537,15 +1832,27 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
             continue;
         }
 
-        if depth < 4 && matches!(cmd_base, "sh" | "bash" | "dash" | "zsh") {
+        if matches!(cmd_base, "sh" | "bash" | "dash" | "zsh") {
             let mut idx = 1;
             while idx < stripped.len() {
                 let a = stripped[idx].as_str();
+                if a == "--" {
+                    break;
+                }
                 if a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c')) {
                     if let Some(inner) = stripped.get(idx + 1) {
-                        let sub_dec = evaluate_cmdline(inner, &current_cwd, depth + 1);
+                        let sub_dec = if depth >= 4 {
+                            HookDecision::force_ask(
+                                "[policy-guard/Lean4] シェルのネスト深度が上限 (4) を超えました (fail-closed): 実行内容を確認してから許可してください",
+                            )
+                        } else {
+                            evaluate_cmdline(inner, &current_cwd, depth + 1)
+                        };
                         if sub_dec.kind > best.kind {
                             best = sub_dec;
+                            if best.kind == DecisionKind::Deny {
+                                return best;
+                            }
                         }
                     }
                     break;
@@ -1604,9 +1911,13 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                     &[],
                     "[policy-guard/Lean4] 【確認要】外部公開・配布操作（externalPublish）: パッケージやリポジトリが外部へ公開されます。機密情報や公開範囲を確認してから許可してください",
                 ),
-                MatchedAction::GitCommit { repo_override } => {
+                MatchedAction::GitCommit {
+                    repo_override,
+                    include_worktree,
+                } => {
                     let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
-                    check_git_commit_secrets(&repo).unwrap_or_else(HookDecision::allow)
+                    check_git_commit_secrets(&repo, include_worktree)
+                        .unwrap_or_else(HookDecision::allow)
                 }
                 MatchedAction::GitPublicPushCheck { repo_override } => {
                     let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
@@ -1933,17 +2244,26 @@ mod tests {
         assert_eq!(
             classify_cmd_line("git commit --amend --no-edit"),
             vec![
-                MatchedAction::GitCommit { repo_override: None },
+                MatchedAction::GitCommit {
+                    repo_override: None,
+                    include_worktree: false,
+                },
                 MatchedAction::HistoryRewrite,
             ]
         );
         assert_eq!(
             classify_cmd_line("git commit -m msg"),
-            vec![MatchedAction::GitCommit { repo_override: None }]
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: false,
+            }]
         );
         assert_eq!(
             classify_cmd_line("git commit -- --amend"),
-            vec![MatchedAction::GitCommit { repo_override: None }]
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: true,
+            }]
         );
     }
 
@@ -1983,19 +2303,19 @@ mod tests {
         fs::write(repo.join("secret.txt"), "token = \"dummy\"\n").unwrap();
         assert!(run_git(&repo, &["add", "secret.txt"]).status.success());
 
-        let dec = check_git_commit_secrets_with(&repo, None).expect("must be fail-closed");
+        let dec = check_git_commit_secrets_with(&repo, None, false).expect("must be fail-closed");
         assert_eq!(dec.kind, DecisionKind::ForceAsk);
         assert!(dec.reason.contains("betterleaks"));
 
         assert!(run_git(&repo, &["reset", "-q"]).status.success());
-        assert_eq!(check_git_commit_secrets_with(&repo, None), None);
+        assert_eq!(check_git_commit_secrets_with(&repo, None, false), None);
         let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn commit_secret_scan_rejects_non_git_path() {
         let dir = make_temp_dir("not-git");
-        let dec = check_git_commit_secrets_with(&dir, None).expect("must be fail-closed");
+        let dec = check_git_commit_secrets_with(&dir, None, false).expect("must be fail-closed");
         assert_eq!(dec.kind, DecisionKind::ForceAsk);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2004,7 +2324,7 @@ mod tests {
     fn commit_secret_scan_fails_closed_on_git_error() {
         let repo = make_temp_git_repo("corrupt-index");
         fs::write(repo.join(".git/index"), b"not an index").unwrap();
-        let dec = check_git_commit_secrets_with(&repo, None).expect("must be fail-closed");
+        let dec = check_git_commit_secrets_with(&repo, None, false).expect("must be fail-closed");
         assert_eq!(dec.kind, DecisionKind::ForceAsk);
         assert!(dec.reason.contains("diff --cached"));
         let _ = fs::remove_dir_all(&repo);
@@ -2127,5 +2447,278 @@ mod tests {
         assert!(!is_force_push_recoverable(&lease_main, &repo));
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn commit_all_and_pathspec_scan_worktree_changes() {
+        assert_eq!(
+            classify_cmd_line("git commit -a -m msg"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: true,
+            }]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit --all -m msg"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: true,
+            }]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit -am msg"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: true,
+            }]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit -m msg tracked/a.txt"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: true,
+            }]
+        );
+
+        let repo = init_temp_git_repo("wt-commit");
+        // Modify tracked file without staging it
+        fs::write(repo.join("tracked/a.txt"), "API_KEY=dummy_secret\n").unwrap();
+
+        // Plain `git commit` (include_worktree=false) sees no staged changes
+        assert_eq!(check_git_commit_secrets_with(&repo, None, false), None);
+
+        // `git commit -a` / pathspec commit (include_worktree=true) must NOT skip scanning
+        let dec = check_git_commit_secrets_with(&repo, None, true)
+            .expect("worktree diff must trigger secret scan");
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("betterleaks"));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn help_flag_ignores_option_values() {
+        assert_eq!(
+            classify_cmd_line("git commit -m -h"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: false,
+            }]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit --message -h"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: false,
+            }]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit -am -h"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: true,
+            }]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit -m --help"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: false,
+            }]
+        );
+        assert_eq!(
+            classify_cmd_line("git commit -m --amend"),
+            vec![MatchedAction::GitCommit {
+                repo_override: None,
+                include_worktree: false,
+            }]
+        );
+        // Actual help flags are still recognized
+        assert!(classify_cmd_line("git commit -h").is_empty());
+        assert!(classify_cmd_line("git commit --help").is_empty());
+        assert!(classify_cmd_line("git commit -m msg -h").is_empty());
+    }
+
+    #[test]
+    fn push_delete_and_colon_refspec_are_guarded_and_not_recoverable() {
+        assert_eq!(
+            classify_cmd_line("git push --delete origin main"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("git push -d origin feat/test"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("git push origin :main"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("git push origin :refs/heads/feat/test"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert!(classify_cmd_line("git push --dry-run --delete origin main").is_empty());
+
+        let repo = init_temp_git_repo("push-del");
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim();
+        assert!(Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/feat/test", head])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Even with --force-with-lease and a tracking ref, remote delete is never recoverable
+        let lease_delete = vec![
+            "git".into(),
+            "push".into(),
+            "--force-with-lease".into(),
+            "--delete".into(),
+            "origin".into(),
+            "feat/test".into(),
+        ];
+        assert!(!is_force_push_recoverable(&lease_delete, &repo));
+
+        let lease_colon = vec![
+            "git".into(),
+            "push".into(),
+            "--force-with-lease".into(),
+            "origin".into(),
+            ":feat/test".into(),
+        ];
+        assert!(!is_force_push_recoverable(&lease_colon, &repo));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn shell_nesting_depth_overflow_fails_closed() {
+        let dir = env::temp_dir();
+        let dec = evaluate_cmdline("sh -c 'echo ok'", &dir, 4);
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("ネスト深度"));
+
+        // Nested 5 levels deep from depth 0 must also fail closed
+        let mut nested = "echo ok".to_string();
+        for _ in 0..5 {
+            let escaped = nested.replace('\\', "\\\\").replace('"', "\\\"");
+            nested = format!("sh -c \"{escaped}\"");
+        }
+        let dec_deep = evaluate_cmdline(&nested, &dir, 0);
+        assert_eq!(dec_deep.kind, DecisionKind::ForceAsk);
+        assert!(dec_deep.reason.contains("ネスト深度"));
+    }
+
+    #[test]
+    fn recoverable_rejects_ignored_files_and_force_if_includes_alone() {
+        let repo = init_temp_git_repo("rec-strict");
+        fs::write(repo.join(".gitignore"), "*.secret\n").unwrap();
+        assert!(run_git(&repo, &["add", ".gitignore"]).status.success());
+        assert!(run_git(&repo, &["commit", "-q", "-m", "add gitignore"]).status.success());
+
+        let rm_tracked = vec!["rm".into(), "-rf".into(), "tracked".into()];
+        assert!(is_destructive_delete_recoverable(&rm_tracked, &repo));
+
+        // Ignored file inside tracked dir must make rm -rf non-recoverable
+        fs::write(repo.join("tracked/local.secret"), "keep me\n").unwrap();
+        assert!(!is_destructive_delete_recoverable(&rm_tracked, &repo));
+        fs::remove_file(repo.join("tracked/local.secret")).unwrap();
+        assert!(is_destructive_delete_recoverable(&rm_tracked, &repo));
+
+        // --force-if-includes alone without --force-with-lease is NOT recoverable
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim();
+        assert!(Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/feat/test", head])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let fif_only = vec![
+            "git".into(),
+            "push".into(),
+            "--force-if-includes".into(),
+            "origin".into(),
+            "feat/test".into(),
+        ];
+        assert!(!is_force_push_recoverable(&fif_only, &repo));
+
+        // Combined with --force-with-lease it remains recoverable
+        let lease_and_fif = vec![
+            "git".into(),
+            "push".into(),
+            "--force-with-lease".into(),
+            "--force-if-includes".into(),
+            "origin".into(),
+            "feat/test".into(),
+        ];
+        assert!(is_force_push_recoverable(&lease_and_fif, &repo));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn public_push_sanitization_fails_closed_on_missing_git_or_home() {
+        let non_git = make_temp_dir("pub-non-git");
+        let dec = check_public_push_sanitization_with(&non_git, Some(Path::new("/home/example")))
+            .expect("non-git path must fail-closed");
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        let _ = fs::remove_dir_all(&non_git);
+
+        let repo = make_temp_git_repo("pub-no-home");
+        fs::write(repo.join(".betterleaks.toml"), "title = \"test\"\n").unwrap();
+
+        let dec_no_home =
+            check_public_push_sanitization_with(&repo, None).expect("missing HOME must fail-closed");
+        assert_eq!(dec_no_home.kind, DecisionKind::ForceAsk);
+
+        let dec_root_home = check_public_push_sanitization_with(&repo, Some(Path::new("/")))
+            .expect("root HOME must fail-closed");
+        assert_eq!(dec_root_home.kind, DecisionKind::ForceAsk);
+
+        // With valid HOME and clean commit, passes
+        assert_eq!(
+            check_public_push_sanitization_with(&repo, Some(Path::new("/home/example"))),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn betterleaks_config_fallback_and_ignore_flag() {
+        let dir = make_temp_dir("bl-cfg");
+        assert_eq!(resolve_betterleaks_config(&dir), None);
+
+        let gitleaks = dir.join(".gitleaks.toml");
+        fs::write(&gitleaks, "title = \"g\"\n").unwrap();
+        assert_eq!(resolve_betterleaks_config(&dir), Some(gitleaks.clone()));
+
+        let args_gitleaks = build_betterleaks_args(&dir, Some(&gitleaks), true);
+        let args_str: Vec<String> = args_gitleaks
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_str.contains(&"--staged".to_string()));
+        assert!(args_str.contains(&"--config".to_string()));
+        assert!(args_str.contains(&gitleaks.to_string_lossy().into_owned()));
+        let i_pos = args_str.iter().position(|a| a == "-i").expect("must pass -i");
+        assert_eq!(args_str.get(i_pos + 1), Some(&dir.to_string_lossy().into_owned()));
+
+        let args_unstaged = build_betterleaks_args(&dir, None, false);
+        let unstaged_str: Vec<String> = args_unstaged
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!unstaged_str.contains(&"--staged".to_string()));
+        assert!(unstaged_str.contains(&"--pre-commit".to_string()));
+        assert!(unstaged_str.contains(&"-i".to_string()));
+
+        let betterleaks = dir.join(".betterleaks.toml");
+        fs::write(&betterleaks, "title = \"b\"\n").unwrap();
+        assert_eq!(resolve_betterleaks_config(&dir), Some(betterleaks));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
