@@ -60,6 +60,7 @@ private def usage : String :=
     , "  --expectations-intact"
     , "  --human-approved"
     , "  --different-harness"
+    , "  --recoverable"
     ]
 
 private partial def parseArgs (args : List String) (act : Option Action) (facts : Facts) :
@@ -81,6 +82,7 @@ private partial def parseArgs (args : List String) (act : Option Action) (facts 
   | "--expectations-intact" :: rest => parseArgs rest act { facts with expectationsIntact := true }
   | "--human-approved" :: rest => parseArgs rest act { facts with humanApproved := true }
   | "--different-harness" :: rest => parseArgs rest act { facts with differentHarness := true }
+  | "--recoverable" :: rest => parseArgs rest act { facts with recoverable := true }
   | flag :: _ => .error s!"unknown flag: {flag}"
 
 def main (args : List String) : IO UInt32 := do
