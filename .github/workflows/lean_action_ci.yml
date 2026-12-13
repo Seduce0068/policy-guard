@@ -46,10 +46,11 @@ jobs:
           set -euo pipefail
           BIN=".lake/build/bin/policy-guard-lean"
           test -x "$BIN"
+          ALLOW_JSON='{"decision":"allow","allowed":true,"missing_facts":[]}'
 
           # 1. readOnly is always allowed (exit 0)
           out="$("$BIN" --action readOnly)"
-          test "$out" = '{"allowed":true,"missing_facts":[]}'
+          test "$out" = "$ALLOW_JSON"
 
           # 2. forcePush without human-approved or recoverable is denied (exit 1)
           set +e
@@ -61,11 +62,11 @@ jobs:
 
           # 3. forcePush with human-approved is allowed (exit 0)
           out="$("$BIN" --action forcePush --human-approved)"
-          test "$out" = '{"allowed":true,"missing_facts":[]}'
+          test "$out" = "$ALLOW_JSON"
 
           # 4. forcePush with recoverable is allowed (exit 0)
           out="$("$BIN" --action forcePush --recoverable)"
-          test "$out" = '{"allowed":true,"missing_facts":[]}'
+          test "$out" = "$ALLOW_JSON"
 
           # 5. deploy with recoverable alone is still denied (exit 1, fail-closed)
           set +e
@@ -85,7 +86,7 @@ jobs:
 
           # 7. prApproveOrMerge with different-harness is allowed (exit 0)
           out="$("$BIN" --action prApproveOrMerge --different-harness)"
-          test "$out" = '{"allowed":true,"missing_facts":[]}'
+          test "$out" = "$ALLOW_JSON"
 
           # 8. public commitPush without hygiene flags is denied (exit 1)
           set +e
