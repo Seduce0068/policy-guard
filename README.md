@@ -5,9 +5,9 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
 
 ## Files
 
-- `PolicyGuard.lean`: `Action`, `Facts`, `missingFacts`, `allowed`, and 8 formal
-  safety theorems.
-- `CheckAxioms.lean`: runs `#print axioms` on all 8 theorems to verify zero
+- `PolicyGuard.lean`: `Action`, `Facts` (including `recoverable : Bool`),
+  `missingFacts`, `allowed`, and 25 formal safety theorems.
+- `CheckAxioms.lean`: runs `#print axioms` on all 25 theorems to verify zero
   `sorryAx` and zero custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
   `.lake/build/bin/policy-guard-lean`.
@@ -22,7 +22,11 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
   `~/.gemini/config/hooks.json` (gates `forcePush`, `historyRewrite`,
   non-`/tmp` `destructiveDelete`, `externalPublish`, staged secrets on
   `git commit` via `betterleaks`, and added local home path leaks on public
-  `git push`).
+  `git push`). Mechanically proves `--recoverable` (fail-closed) for clean
+  git-tracked or rebuildable deletions, reflog-backed local history rewrites,
+  and non-protected `--force-with-lease` pushes while keeping external side
+  effects (`secretExport`, `paidAction`, `externalPublish`, `mcpAdd`, `deploy`)
+  strictly `humanApproved`.
 
 ## Build & Formal Verification
 
@@ -30,6 +34,7 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
 cd ~/document/deepseek-harness/default-workspace/policy-guard
 ~/.elan/bin/lake build --wfail
 ~/.elan/bin/lake env lean CheckAxioms.lean
+rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test && /tmp/agy-policy-hook-test
 ```
 
 Expected `#print axioms` output uses standard Lean axioms only (`[propext]`)
@@ -44,8 +49,14 @@ policy-guard --action commitPush --repo ~/path/to/private-repo
 # Denied public commitPush missing hygiene flags
 policy-guard --action commitPush --public --repo ~/path/to/repo
 
-# Denied forcePush without --human-approved
+# Denied forcePush without --human-approved or --recoverable
 policy-guard --action forcePush
+
+# Allowed forcePush when mechanically proven recoverable (e.g. non-protected --force-with-lease)
+policy-guard --action forcePush --recoverable
+
+# Denied deploy even with --recoverable (external side effects always require --human-approved)
+policy-guard --action deploy --recoverable
 
 # Denied commitPush with changed test files but missing --expectations-intact
 policy-guard --action commitPush --test-files-changed
