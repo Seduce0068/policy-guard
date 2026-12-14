@@ -739,6 +739,24 @@ fn has_help_flag(args: &[String]) -> bool {
     has_help_flag_with_value_opts(args, &[], &[])
 }
 
+// INVARIANT: an inspection flag consumed as the value of a preceding flag
+// (a `-`-prefixed token without `=`) does not exempt the action.
+fn has_inspection_flag(args: &[String]) -> bool {
+    for (i, a) in args.iter().enumerate() {
+        if a == "--" {
+            break;
+        }
+        if a == "--help" || a == "-h" || a == "--schema" || a == "--print-scope-only" {
+            let prev_consumes_value =
+                i > 0 && args[i - 1].starts_with('-') && !args[i - 1].contains('=');
+            if !prev_consumes_value {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn git_subcmd_value_opts(subcmd: &str) -> (&'static [&'static str], &'static [char]) {
     match subcmd {
         "commit" => (
@@ -1066,11 +1084,7 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
             }
         }
         "gwscli" => {
-            if has_help_flag(rest)
-                || rest
-                    .iter()
-                    .any(|a| a == "--schema" || a == "--print-scope-only")
-            {
+            if has_inspection_flag(rest) {
                 return actions;
             }
             let mut pos: Vec<&str> = Vec::new();
@@ -2856,5 +2870,61 @@ mod tests {
         assert!(classify_command(&to_vec(&["gwscli", "tasks", "list_tasks"])).is_empty());
         assert!(classify_command(&to_vec(&["gwscli", "drive", "share_file", "--help"])).is_empty());
         assert!(classify_command(&to_vec(&["gwscli", "drive", "trash_file", "--schema"])).is_empty());
+
+        // Inspection flags appearing as a flag value must not exempt the action
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "gmail",
+                "send_message",
+                "--to",
+                "user@example.invalid",
+                "--body",
+                "--help"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "gmail",
+                "send_message",
+                "--to",
+                "user@example.invalid",
+                "--body",
+                "--schema"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "chat",
+                "send_message",
+                "--messageText",
+                "--help"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "drive",
+                "share_file",
+                "--emailAddress",
+                "--schema"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        // Inspection flag after a consumed value remains exempt
+        assert!(classify_command(&to_vec(&[
+            "gwscli",
+            "gmail",
+            "send_message",
+            "--body",
+            "hello",
+            "--help"
+        ]))
+        .is_empty());
     }
 }
