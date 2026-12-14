@@ -739,6 +739,24 @@ fn has_help_flag(args: &[String]) -> bool {
     has_help_flag_with_value_opts(args, &[], &[])
 }
 
+// INVARIANT: an inspection flag consumed as the value of a preceding flag
+// (a `-`-prefixed token without `=`) does not exempt the action.
+fn has_inspection_flag(args: &[String]) -> bool {
+    for (i, a) in args.iter().enumerate() {
+        if a == "--" {
+            break;
+        }
+        if a == "--help" || a == "-h" || a == "--schema" || a == "--print-scope-only" {
+            let prev_consumes_value =
+                i > 0 && args[i - 1].starts_with('-') && !args[i - 1].contains('=');
+            if !prev_consumes_value {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn git_subcmd_value_opts(subcmd: &str) -> (&'static [&'static str], &'static [char]) {
     match subcmd {
         "commit" => (
@@ -1063,6 +1081,54 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                 }
             } else if pos.first() == Some(&"gist") && pos.get(1) == Some(&"create") {
                 actions.push(MatchedAction::ExternalPublish);
+            }
+        }
+        "gwscli" => {
+            if has_inspection_flag(rest) {
+                return actions;
+            }
+            let mut pos: Vec<&str> = Vec::new();
+            let mut skip_next = false;
+            for a in rest {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if a == "--oauth_token" {
+                    skip_next = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    continue;
+                }
+                pos.push(a.as_str());
+                if pos.len() >= 2 {
+                    break;
+                }
+            }
+            match (pos.first().copied(), pos.get(1).copied()) {
+                (Some("drive"), Some("share_file" | "request_access"))
+                | (Some("gmail"), Some("send_message" | "reply" | "forward"))
+                | (Some("chat"), Some("send_message" | "create_message" | "post_message" | "reply")) => {
+                    actions.push(MatchedAction::ExternalPublish);
+                }
+                (Some("drive"), Some("trash_file" | "delete_file" | "upload_file_revision"))
+                | (
+                    Some("gmail"),
+                    Some(
+                        "trash_message"
+                            | "trash_thread"
+                            | "mark_message_spam"
+                            | "mark_thread_spam"
+                            | "apply_sensitive_message_label"
+                            | "apply_sensitive_thread_label",
+                    ),
+                )
+                | (Some("tasks"), Some("delete_task"))
+                | (Some("calendar"), Some("delete_event")) => {
+                    actions.push(MatchedAction::DestructiveDelete);
+                }
+                _ => {}
             }
         }
         _ => {}
@@ -2720,5 +2786,145 @@ mod tests {
         assert_eq!(resolve_betterleaks_config(&dir), Some(betterleaks));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gwscli_classification_rules() {
+        let to_vec = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // External publish (share/send/reply/forward)
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "drive",
+                "share_file",
+                "--fileId",
+                "id1",
+                "--role",
+                "reader",
+                "--emailAddress",
+                "user@example.invalid"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "gmail",
+                "send_message",
+                "--to",
+                "user@example.invalid"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&["gwscli", "gmail", "reply", "--threadId", "t1"])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&["gwscli", "chat", "send_message", "--space", "s1"])),
+            vec![MatchedAction::ExternalPublish]
+        );
+
+        // Destructive delete / overwrite (must NOT be auto-recoverable)
+        let trash_cmd = to_vec(&["gwscli", "drive", "trash_file", "--fileId", "id1"]);
+        assert_eq!(
+            classify_command(&trash_cmd),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(!is_destructive_delete_recoverable(&trash_cmd, Path::new("/tmp")));
+
+        assert_eq!(
+            classify_command(&to_vec(&["gwscli", "drive", "upload_file_revision", "--fileId", "id1"])),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&["gwscli", "tasks", "delete_task", "--taskId", "t1"])),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&["gwscli", "calendar", "delete_event", "--eventId", "e1"])),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&["gwscli", "gmail", "trash_thread", "--threadId", "t1"])),
+            vec![MatchedAction::DestructiveDelete]
+        );
+
+        // Global flag before service/action still classified
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "--oauth_token",
+                "tok",
+                "drive",
+                "share_file",
+                "--fileId",
+                "id1"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+
+        // Read-only and inspection flags remain allowed
+        assert!(classify_command(&to_vec(&["gwscli", "drive", "list_recent_files"])).is_empty());
+        assert!(classify_command(&to_vec(&["gwscli", "tasks", "list_tasks"])).is_empty());
+        assert!(classify_command(&to_vec(&["gwscli", "drive", "share_file", "--help"])).is_empty());
+        assert!(classify_command(&to_vec(&["gwscli", "drive", "trash_file", "--schema"])).is_empty());
+
+        // Inspection flags appearing as a flag value must not exempt the action
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "gmail",
+                "send_message",
+                "--to",
+                "user@example.invalid",
+                "--body",
+                "--help"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "gmail",
+                "send_message",
+                "--to",
+                "user@example.invalid",
+                "--body",
+                "--schema"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "chat",
+                "send_message",
+                "--messageText",
+                "--help"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_command(&to_vec(&[
+                "gwscli",
+                "drive",
+                "share_file",
+                "--emailAddress",
+                "--schema"
+            ])),
+            vec![MatchedAction::ExternalPublish]
+        );
+        // Inspection flag after a consumed value remains exempt
+        assert!(classify_command(&to_vec(&[
+            "gwscli",
+            "gmail",
+            "send_message",
+            "--body",
+            "hello",
+            "--help"
+        ]))
+        .is_empty());
     }
 }
