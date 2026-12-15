@@ -1878,6 +1878,11 @@ fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
 }
 
 fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecision {
+    if cmd_line.contains("$(") || cmd_line.contains('`') || cmd_line.contains("<(") {
+        return HookDecision::force_ask(
+            "[policy-guard/Lean4] コマンド置換・プロセス置換を含むコマンドは自動許可しません (fail-closed): 実行内容を確認してから許可してください",
+        );
+    }
     let mut best = HookDecision::allow();
     let mut current_cwd = initial_cwd.to_path_buf();
 
