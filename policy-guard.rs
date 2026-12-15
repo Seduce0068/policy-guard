@@ -152,6 +152,11 @@ fn home_dir() -> Option<PathBuf> {
 fn find_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
+        // Relative or empty PATH entries resolve against the (possibly
+        // attacker-controlled) current directory; never trust them.
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(bin_name);
         if candidate.is_file() {
             return Some(candidate);
@@ -174,13 +179,6 @@ fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> 
         let p = PathBuf::from(env_p);
         if p.is_file() {
             return Ok(p);
-        }
-    }
-
-    if let Ok(cwd) = env::current_dir() {
-        let local = cwd.join(".lake/build/bin/policy-guard-lean");
-        if local.is_file() {
-            return Ok(local);
         }
     }
 
@@ -583,14 +581,25 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
         }
     }
 
-    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard"])
-        && out.status.success()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let t = line.trim();
-            if !t.is_empty() && !changed_files.iter().any(|f| f == t) {
-                changed_files.push(t.to_string());
+    match run_git(repo, &["ls-files", "--others", "--exclude-standard"]) {
+        Ok(out) if out.status.success() => {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if !t.is_empty() && !changed_files.iter().any(|f| f == t) {
+                    changed_files.push(t.to_string());
+                }
             }
+        }
+        Ok(out) => {
+            notes.push(format!(
+                "git ls-files failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+            return (false, false);
+        }
+        Err(err) => {
+            notes.push(err);
+            return (false, false);
         }
     }
 
@@ -627,6 +636,7 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
         scan_corpus.push_str(&String::from_utf8_lossy(&out.stdout));
     }
 
+    let mut untracked_skipped = false;
     if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard"])
         && out.status.success()
     {
@@ -636,20 +646,33 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
                 continue;
             }
             let full = repo.join(rel);
-            if let Ok(meta) = fs::metadata(&full)
-                && meta.is_file()
-                && meta.len() <= 1_048_576
-                && let Ok(bytes) = fs::read(&full)
-                && !bytes.contains(&0)
-            {
-                scan_corpus.push('\n');
-                scan_corpus.push_str(&String::from_utf8_lossy(&bytes));
+            let scannable = fs::metadata(&full)
+                .map(|meta| meta.is_file() && meta.len() <= 1_048_576)
+                .unwrap_or(false);
+            if !scannable {
+                untracked_skipped = true;
+                continue;
+            }
+            match fs::read(&full) {
+                Ok(bytes) if !bytes.contains(&0) => {
+                    scan_corpus.push('\n');
+                    scan_corpus.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                _ => {
+                    untracked_skipped = true;
+                }
             }
         }
     }
 
     let patterns = build_forbidden_patterns();
-    let mut clean = true;
+    let mut clean = !untracked_skipped;
+    if untracked_skipped {
+        notes.push(
+            "some untracked files could not be scanned (too large, binary, or unreadable); failing closed"
+                .to_string(),
+        );
+    }
     for (pat, kind) in &patterns {
         if scan_corpus.contains(pat.as_str()) {
             notes.push(format!("sanitization hit ({kind}) in git diff/untracked files"));
