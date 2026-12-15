@@ -149,11 +149,18 @@ fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
 fn find_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(bin_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -557,16 +564,15 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
 
     let mut changed_files: Vec<String> = Vec::new();
     let diff_name_args: &[&str] = if has_head {
-        &["diff", "--name-only", "HEAD"]
+        &["diff", "--name-only", "-z", "HEAD"]
     } else {
-        &["diff", "--cached", "--name-only"]
+        &["diff", "--cached", "--name-only", "-z"]
     };
     match run_git(repo, diff_name_args) {
         Ok(out) if out.status.success() => {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    changed_files.push(t.to_string());
+            for raw in out.stdout.split(|&b| b == 0) {
+                if !raw.is_empty() {
+                    changed_files.push(String::from_utf8_lossy(raw).into_owned());
                 }
             }
         }
@@ -583,13 +589,15 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
         }
     }
 
-    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard"])
+    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])
         && out.status.success()
     {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let t = line.trim();
-            if !t.is_empty() && !changed_files.iter().any(|f| f == t) {
-                changed_files.push(t.to_string());
+        for raw in out.stdout.split(|&b| b == 0) {
+            if !raw.is_empty() {
+                let path = String::from_utf8_lossy(raw).into_owned();
+                if !changed_files.iter().any(|f| f == &path) {
+                    changed_files.push(path);
+                }
             }
         }
     }
@@ -627,16 +635,16 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
         scan_corpus.push_str(&String::from_utf8_lossy(&out.stdout));
     }
 
-    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard"])
+    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])
         && out.status.success()
     {
-        for rel in String::from_utf8_lossy(&out.stdout).lines() {
-            let rel = rel.trim();
-            if rel.is_empty() {
+        for raw in out.stdout.split(|&b| b == 0) {
+            if raw.is_empty() {
                 continue;
             }
+            let rel = Path::new(OsStr::from_bytes(raw));
             let full = repo.join(rel);
-            if let Ok(meta) = fs::metadata(&full)
+            if let Ok(meta) = fs::symlink_metadata(&full)
                 && meta.is_file()
                 && meta.len() <= 1_048_576
                 && let Ok(bytes) = fs::read(&full)
