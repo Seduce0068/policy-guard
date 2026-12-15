@@ -1,4 +1,5 @@
 #!/usr/bin/env rust-script
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Policy guardrail wrapper around the Lean 4 formal verifier (`policy-guard-lean`).
 //!
 //! Collects deterministic facts from a target repository (`betterleaks` secret scan,
@@ -80,7 +81,7 @@ Options:
   --expectations-intact    Assert test expectations/assertions were not weakened
   --human-approved         Assert explicit human approval is present
   --different-harness      Assert executor and PR author harnesses differ
-  --recoverable            Assert action was verified as mechanically recoverable
+  --recoverable            Caller-attested: assert action was verified as mechanically recoverable
   --executor-harness <name>  Executing harness name (e.g. dsh, opencode, agy)
   --pr-author-harness <name> PR author harness name (e.g. gemini)
   -h, --help               Show this help message"

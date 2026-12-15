@@ -24,9 +24,10 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
   `git commit` via `betterleaks`, and added local home path leaks on public
   `git push`). Mechanically proves `--recoverable` (fail-closed) for clean
   git-tracked or rebuildable deletions, reflog-backed local history rewrites,
-  and non-protected `--force-with-lease` pushes while keeping external side
-  effects (`secretExport`, `paidAction`, `externalPublish`, `mcpAdd`, `deploy`)
-  strictly `humanApproved`.
+  and non-protected `--force-with-lease` pushes while keeping the external side
+  effects it actually classifies (`externalPublish`) strictly `humanApproved`.
+  Operations it does not classify (e.g. `deploy`, `secretExport`, `paidAction`,
+  `mcpAdd`) are not gated by this hook.
 
 ## Build & Formal Verification
 
@@ -37,8 +38,8 @@ cd ~/document/deepseek-harness/default-workspace/policy-guard
 rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test && /tmp/agy-policy-hook-test
 ```
 
-Expected `#print axioms` output uses standard Lean axioms only (`[propext]`)
-with no `sorryAx` or custom axioms.
+Expected `#print axioms` output is limited to the CI allowlist (`propext`,
+`Classical.choice`, `Quot.sound`) with no `sorryAx` or custom axioms.
 
 ## Usage
 
@@ -52,7 +53,8 @@ policy-guard --action commitPush --public --repo ~/path/to/repo
 # Denied forcePush without --human-approved or --recoverable
 policy-guard --action forcePush
 
-# Allowed forcePush when mechanically proven recoverable (e.g. non-protected --force-with-lease)
+# Allowed forcePush when the caller asserts recoverable (the flag is an assertion;
+# only agy-policy-hook's recoverable checks verify it mechanically)
 policy-guard --action forcePush --recoverable
 
 # Denied deploy even with --recoverable (external side effects always require --human-approved)
@@ -87,3 +89,7 @@ When syncing formal models or harness checks with product code changes:
 - Keep `CheckAxioms.lean` (`#print axioms`) mandatory in verification so `sorryAx` or custom axioms cannot slip in.
 - Enforce 4-phase separation (`derivation` → `preparation` → `fixing` → `final check`): never self-certify fixes inside the fixing phase or invent ad-hoc gates unrelated to the invariant.
 - Separate read-only inspection from harmful side-effect stops (`externalPublish`, `destructiveDelete`, secret exfiltration), and require provenance checks when persisting external content into memory or policy state.
+
+## License
+
+`AGPL-3.0-or-later` (see [LICENSE](LICENSE)). This repository's own code is made available under that license; `--recoverable` is a caller assertion, not a proof performed by `policy-guard` itself.
