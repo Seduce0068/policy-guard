@@ -5,8 +5,9 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
 
 ## Files
 
-- `PolicyGuard.lean`: `Action`, `Facts` (including `recoverable : Bool`),
-  `missingFacts`, `allowed`, and 25 formal safety theorems.
+- `PolicyGuard.lean`: `Action`, `Decision` (`allow` / `forceAsk` / `deny`),
+  `Facts` (including `recoverable : Bool`), `missingFacts`, `allowed`, `decide`,
+  and 25 formal safety theorems.
 - `CheckAxioms.lean`: runs `#print axioms` on all 25 theorems to verify zero
   `sorryAx` and zero custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
@@ -31,9 +32,11 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
 ## Build & Formal Verification
 
 ```bash
-cd ~/document/deepseek-harness/default-workspace/policy-guard
+cd /path/to/policy-guard
 ~/.elan/bin/lake build --wfail
 ~/.elan/bin/lake env lean CheckAxioms.lean
+tail -n +2 policy-guard.rs > /tmp/policy-guard.rs
+rustc --edition 2024 -D warnings --test /tmp/policy-guard.rs -o /tmp/policy-guard-test && /tmp/policy-guard-test
 rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test && /tmp/agy-policy-hook-test
 ```
 
@@ -73,8 +76,8 @@ policy-guard --action prApproveOrMerge
 
 Exit codes:
 
-- `0`: allowed
-- `1`: denied (`missing_facts` listed in JSON output)
+- `0`: allowed (`"decision":"allow"`, `"allowed":true`)
+- `1`: blocked (`"decision":"force_ask"` or `"deny"`, `"allowed":false`, with `missing_facts` listed in JSON output)
 - `2`: invocation or configuration error
 
 ## Formal Verification Maintenance Rules

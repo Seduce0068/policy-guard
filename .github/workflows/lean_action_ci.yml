@@ -17,6 +17,7 @@ jobs:
   lean-and-determinism:
     name: Lean Formal Verification & Determinism
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -88,23 +89,51 @@ jobs:
           out="$("$BIN" --action prApproveOrMerge --different-harness)"
           test "$out" = "$ALLOW_JSON"
 
-          # 8. public commitPush without hygiene flags is denied (exit 1)
+          # 8. public commitPush without hygiene flags is denied (exit 1, decision=deny)
           set +e
           out="$("$BIN" --action commitPush --public)"
           rc=$?
           set -e
           test "$rc" -eq 1
+          echo "$out" | grep -q '"decision":"deny"'
           echo "$out" | grep -q '"allowed":false'
+
+          # 9. publicPushSanitization without --sanitized-passed is hard-denied (exit 1, decision=deny)
+          set +e
+          out="$("$BIN" --action publicPushSanitization)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"decision":"deny"'
+
+          # 10. publicPushSanitization with --sanitized-passed is allowed (exit 0)
+          out="$("$BIN" --action publicPushSanitization --sanitized-passed)"
+          test "$out" = "$ALLOW_JSON"
+
+          # 11. deploy with tests+betterleaks but without --human-approved yields force_ask (exit 1)
+          set +e
+          out="$("$BIN" --action deploy --tests-passed --betterleaks-passed)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"decision":"force_ask"'
 
   rust-check:
     name: Rust Strict Build & Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Validate git hook shell syntax
+        run: |
+          set -euo pipefail
+          bash -n .githooks/pre-commit
+          bash -n .githooks/pre-push
 
       - name: Compile & test std-only Rust binaries (edition 2024, deny warnings)
         run: |

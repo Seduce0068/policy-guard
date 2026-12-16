@@ -3,7 +3,7 @@ set -euo pipefail
 
 remote_name="${1:?remote name required}"
 
-ALLOWED_EMAIL_REGEX="${HYGIENE_ALLOWED_EMAIL_REGEX:-^[0-9]+\+[^@]+@users\.noreply\.github\.com$}"
+ALLOWED_EMAIL_REGEX="${HYGIENE_ALLOWED_EMAIL_REGEX:-^[0-9]+\+[^@]+@users\.noreply\.github\.com$|^noreply@github\.com$}"
 LOCAL_PII_FILE="${HYGIENE_PII_PATTERNS_FILE:-$HOME/.config/git-hygiene/pii-patterns.txt}"
 GENERIC_PII_REGEX='(/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/|[a-zA-Z0-9._-]+\.ts\.net)'
 ZERO_SHA="0000000000000000000000000000000000000000"
@@ -49,13 +49,13 @@ check_commits() {
     }
   ')"
   if [[ -n "$diff_added" ]]; then
-    if hit="$(printf '%s\n' "$diff_added" | grep -En "$GENERIC_PII_REGEX" | cut -d: -f1-3 | head -n 5)" && [[ -n "$hit" ]]; then
+    if hit="$(grep -En -m 5 "$GENERIC_PII_REGEX" <<< "$diff_added" | cut -d: -f1-3)" && [[ -n "$hit" ]]; then
       err "汎用 PII パターンを検知 ($ref_label):"
       printf '%s\n' "$hit" >&2
       return 1
     fi
     if grep -Eqv '^\s*(#|$)' "$LOCAL_PII_FILE"; then
-      if hit="$(printf '%s\n' "$diff_added" | grep -Enf <(grep -Ev '^\s*(#|$)' "$LOCAL_PII_FILE") | cut -d: -f1-3 | head -n 5)" && [[ -n "$hit" ]]; then
+      if hit="$(grep -En -m 5 -f <(grep -Ev '^\s*(#|$)' "$LOCAL_PII_FILE") <<< "$diff_added" | cut -d: -f1-3)" && [[ -n "$hit" ]]; then
         err "固有 PII パターンを検知 ($ref_label):"
         printf '%s\n' "$hit" >&2
         return 1
