@@ -114,5 +114,7 @@ jobs:
           rustc --edition 2024 -D warnings /tmp/policy-guard.rs -o /tmp/policy-guard
           rustc --edition 2024 -D warnings agy-policy-hook.rs -o /tmp/agy-policy-hook
           rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test
+          rustc --edition 2024 -D warnings --test /tmp/policy-guard.rs -o /tmp/policy-guard-test
           /tmp/policy-guard --help > /dev/null
+          /tmp/policy-guard-test
           /tmp/agy-policy-hook-test
