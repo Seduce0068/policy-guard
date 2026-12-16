@@ -479,7 +479,10 @@ fn is_test_path(rel_path: &str) -> bool {
         }
     }
     let file_name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
-    file_name.starts_with("test_")
+    let stem = file_name.split('.').next().unwrap_or(file_name);
+    stem == "test"
+        || stem == "tests"
+        || file_name.starts_with("test_")
         || file_name.starts_with("tests_")
         || file_name.contains("_test.")
         || file_name.contains("_tests.")
@@ -917,8 +920,13 @@ mod tests {
         assert!(is_test_path("tests/integration.rs"));
         assert!(is_test_path("src/foo_test.rs"));
         assert!(is_test_path("pkg/spec/handler.spec.ts"));
+        assert!(is_test_path("src/test.rs"));
+        assert!(is_test_path("src/tests.rs"));
+        assert!(is_test_path("test.rs"));
         assert!(!is_test_path("src/main.rs"));
         assert!(!is_test_path("docs/testing-guide.md"));
+        assert!(!is_test_path("src/testing.rs"));
+        assert!(!is_test_path("src/latest.rs"));
     }
 
     #[test]
