@@ -450,6 +450,34 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                     i += 1;
                 }
             }
+            '(' | ')' | '{' | '}' => {
+                flush_tok(&mut current_tok, &mut in_token, &mut current_tokens);
+                flush_seg(&mut current_tokens, &mut segments);
+                i += 1;
+            }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
+                in_token = true;
+                current_tok.push('$');
+                current_tok.push('{');
+                i += 2;
+                let mut brace_depth = 1usize;
+                while i < chars.len() && brace_depth > 0 {
+                    let bc = chars[i];
+                    if bc == '\\' && i + 1 < chars.len() {
+                        current_tok.push(bc);
+                        current_tok.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if bc == '{' {
+                        brace_depth += 1;
+                    } else if bc == '}' {
+                        brace_depth -= 1;
+                    }
+                    current_tok.push(bc);
+                    i += 1;
+                }
+            }
             _ => {
                 in_token = true;
                 current_tok.push(c);
@@ -461,6 +489,125 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
     flush_tok(&mut current_tok, &mut in_token, &mut current_tokens);
     flush_seg(&mut current_tokens, &mut segments);
     segments
+}
+
+/// Extract inner command strings from POSIX command substitutions (`$(...)` and `` `...` ``),
+/// respecting single quotes (literal) and backslash escapes while scanning inside double quotes.
+fn extract_command_substitutions(cmd: &str) -> Vec<String> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut subs = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            i += if i + 1 < chars.len() { 2 } else { 1 };
+            continue;
+        }
+        if !in_double && c == '\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_double
+            && c == '#'
+            && (i == 0 || matches!(chars[i - 1], ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | '{'))
+        {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            i += 2;
+            let start = i;
+            let mut depth = 1usize;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            while i < chars.len() && depth > 0 {
+                let sc = chars[i];
+                if sub_single {
+                    if sc == '\'' {
+                        sub_single = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if sc == '\\' {
+                    i += if i + 1 < chars.len() { 2 } else { 1 };
+                    continue;
+                }
+                if !sub_double && sc == '\'' {
+                    sub_single = true;
+                    i += 1;
+                    continue;
+                }
+                if sc == '"' {
+                    sub_double = !sub_double;
+                    i += 1;
+                    continue;
+                }
+                if !sub_double {
+                    if sc == '(' {
+                        depth += 1;
+                    } else if sc == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let inner: String = chars[start..i].iter().collect();
+            if !inner.trim().is_empty() {
+                subs.push(inner);
+            }
+            if i < chars.len() && chars[i] == ')' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '`' {
+            i += 1;
+            let mut inner = String::new();
+            while i < chars.len() && chars[i] != '`' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    let next = chars[i + 1];
+                    if matches!(next, '$' | '`' | '\\') || (in_double && next == '"') {
+                        inner.push(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+                inner.push(chars[i]);
+                i += 1;
+            }
+            if !inner.trim().is_empty() {
+                subs.push(inner);
+            }
+            if i < chars.len() && chars[i] == '`' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    subs
 }
 
 fn is_env_assignment(tok: &str) -> bool {
@@ -517,20 +664,33 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                 }
             }
             "env" => {
+                let env_start = idx;
                 idx += 1;
+                let mut has_split_string = false;
                 while idx < tokens.len() {
                     let arg = tokens[idx].as_str();
                     if arg == "--" {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-u" | "-C" | "-S" | "--unset" | "--chdir") {
+                    if arg == "-S"
+                        || arg == "--split-string"
+                        || arg.starts_with("--split-string=")
+                        || (arg.starts_with("-S") && arg.len() > 2)
+                    {
+                        has_split_string = true;
+                        break;
+                    }
+                    if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
                         idx += 2;
                     } else if arg.starts_with('-') || is_env_assignment(arg) {
                         idx += 1;
                     } else {
                         break;
                     }
+                }
+                if has_split_string {
+                    return &tokens[env_start..];
                 }
             }
             "timeout" => {
@@ -586,6 +746,44 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                     }
                 }
             }
+            "exec" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-a" {
+                        idx += 2;
+                    } else if matches!(arg, "-c" | "-l") {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "time" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-p" {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nohup" | "builtin" | "!" => {
+                idx += 1;
+                if idx < tokens.len() && tokens[idx] == "--" {
+                    idx += 1;
+                }
+            }
             _ => return &tokens[idx..],
         }
     }
@@ -627,8 +825,11 @@ fn is_safe_tmp_target(target: &str) -> bool {
     if !target.starts_with("/tmp/") {
         return false;
     }
+    if target.contains('$') || target.contains('`') {
+        return false;
+    }
     let rest = target.trim_start_matches("/tmp/").trim_matches('/');
-    if rest.is_empty() {
+    if rest.is_empty() || rest == "*" {
         return false;
     }
     !target.split('/').any(|comp| comp == "..")
@@ -861,6 +1062,7 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                                 || a == "--force-with-lease"
                                 || a.starts_with("--force-with-lease=")
                                 || a == "--force-if-includes"
+                                || a == "--mirror"
                                 || short_opt_has_flag(a, 'f', short_val_opts)
                             {
                                 is_force = true;
@@ -906,27 +1108,51 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                 }
                 "rebase" => {
                     let mut double_dash = false;
+                    let mut skip_next = false;
                     for a in sub_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
                         if !double_dash && a == "--" {
                             double_dash = true;
                             continue;
                         }
-                        if !double_dash && (a == "--interactive" || short_opt_contains(a, 'i')) {
-                            actions.push(MatchedAction::HistoryRewrite);
-                            break;
+                        if !double_dash && a.starts_with('-') {
+                            if a == "--interactive" || short_opt_has_flag(a, 'i', short_val_opts) {
+                                actions.push(MatchedAction::HistoryRewrite);
+                                break;
+                            }
+                            if long_val_opts.contains(&a.as_str())
+                                || short_opt_consumes_next_arg(a, short_val_opts)
+                            {
+                                skip_next = true;
+                            }
                         }
                     }
                 }
                 "tag" => {
                     let mut double_dash = false;
+                    let mut skip_next = false;
                     for a in sub_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
                         if !double_dash && a == "--" {
                             double_dash = true;
                             continue;
                         }
-                        if !double_dash && (a == "--force" || short_opt_contains(a, 'f')) {
-                            actions.push(MatchedAction::HistoryRewrite);
-                            break;
+                        if !double_dash && a.starts_with('-') {
+                            if a == "--force" || short_opt_has_flag(a, 'f', short_val_opts) {
+                                actions.push(MatchedAction::HistoryRewrite);
+                                break;
+                            }
+                            if long_val_opts.contains(&a.as_str())
+                                || short_opt_consumes_next_arg(a, short_val_opts)
+                            {
+                                skip_next = true;
+                            }
                         }
                     }
                 }
@@ -1004,20 +1230,131 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
             }
         }
         "cargo" => {
-            let sub = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
-            if sub == Some("publish") && !has_help_flag(rest) {
-                let dry_run = rest.iter().any(|a| a == "--dry-run" || a == "-n");
+            let cargo_long_val_opts: &[&str] = &[
+                "--config",
+                "--color",
+                "--explain",
+                "--registry",
+                "--token",
+                "--index",
+                "--manifest-path",
+                "--target",
+                "--target-dir",
+                "--features",
+                "--package",
+                "--jobs",
+            ];
+            let cargo_short_val_opts: &[char] = &['C', 'Z', 'p', 'F', 'j'];
+            let mut sub_idx = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if a == "--" {
+                    break;
+                }
+                if a.starts_with('+') {
+                    i += 1;
+                    continue;
+                }
+                if cargo_long_val_opts.contains(&a)
+                    || short_opt_consumes_next_arg(a, cargo_short_val_opts)
+                {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                sub_idx = Some(i);
+                break;
+            }
+            if let Some(idx) = sub_idx
+                && rest[idx] == "publish"
+                && !has_help_flag_with_value_opts(rest, cargo_long_val_opts, cargo_short_val_opts)
+            {
+                let mut dry_run = false;
+                let mut skip_next = false;
+                for a in &rest[idx + 1..] {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "--dry-run" || short_opt_has_flag(a, 'n', cargo_short_val_opts) {
+                        dry_run = true;
+                        break;
+                    }
+                    if cargo_long_val_opts.contains(&a.as_str())
+                        || short_opt_consumes_next_arg(a, cargo_short_val_opts)
+                    {
+                        skip_next = true;
+                    }
+                }
                 if !dry_run {
                     actions.push(MatchedAction::ExternalPublish);
                 }
             }
         }
         "npm" => {
-            let sub = rest.iter().find(|a| !a.starts_with('-')).map(String::as_str);
-            if sub == Some("publish") && !has_help_flag(rest) {
-                let dry_run = rest
-                    .iter()
-                    .any(|a| a == "--dry-run" || a == "--dry-run=true");
+            let npm_long_val_opts: &[&str] = &[
+                "--prefix",
+                "--registry",
+                "--userconfig",
+                "--cache",
+                "--loglevel",
+                "--workspace",
+                "--tag",
+                "--access",
+                "--otp",
+            ];
+            let npm_short_val_opts: &[char] = &['C', 'w'];
+            let mut sub_idx = None;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if a == "--" {
+                    break;
+                }
+                if npm_long_val_opts.contains(&a)
+                    || short_opt_consumes_next_arg(a, npm_short_val_opts)
+                {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                sub_idx = Some(i);
+                break;
+            }
+            if let Some(idx) = sub_idx
+                && rest[idx] == "publish"
+                && !has_help_flag_with_value_opts(rest, npm_long_val_opts, npm_short_val_opts)
+            {
+                let mut dry_run = false;
+                let mut skip_next = false;
+                for a in &rest[idx + 1..] {
+                    if skip_next {
+                        skip_next = false;
+                        continue;
+                    }
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "--dry-run" || a == "--dry-run=true" {
+                        dry_run = true;
+                        break;
+                    }
+                    if npm_long_val_opts.contains(&a.as_str())
+                        || short_opt_consumes_next_arg(a, npm_short_val_opts)
+                    {
+                        skip_next = true;
+                    }
+                }
                 if !dry_run {
                     actions.push(MatchedAction::ExternalPublish);
                 }
@@ -1030,32 +1367,48 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
             }
         }
         "gh" => {
-            if has_help_flag_with_value_opts(
-                rest,
-                &[
-                    "--desc",
-                    "--filename",
-                    "--title",
-                    "--description",
-                    "--homepage",
-                    "--visibility",
-                    "--repo",
-                    "--source",
-                    "--remote",
-                    "--team",
-                    "--template",
-                    "--license",
-                    "--gitignore",
-                ],
-                &['d', 'f', 't', 'R'],
-            ) {
+            let gh_long_val_opts: &[&str] = &[
+                "--desc",
+                "--filename",
+                "--title",
+                "--description",
+                "--homepage",
+                "--visibility",
+                "--repo",
+                "--hostname",
+                "--source",
+                "--remote",
+                "--team",
+                "--template",
+                "--license",
+                "--gitignore",
+            ];
+            let gh_short_val_opts: &[char] = &['d', 'f', 't', 'R'];
+            if has_help_flag_with_value_opts(rest, gh_long_val_opts, gh_short_val_opts) {
                 return actions;
             }
-            let pos: Vec<&str> = rest
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
+            let mut pos: Vec<&str> = Vec::new();
+            let mut skip_next = false;
+            let mut double_dash = false;
+            for a in rest {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if !double_dash && a == "--" {
+                    double_dash = true;
+                    continue;
+                }
+                if !double_dash && a.starts_with('-') {
+                    if gh_long_val_opts.contains(&a.as_str())
+                        || short_opt_consumes_next_arg(a, gh_short_val_opts)
+                    {
+                        skip_next = true;
+                    }
+                    continue;
+                }
+                pos.push(a.as_str());
+            }
             if pos.first() == Some(&"repo") {
                 if pos.get(1) == Some(&"create") && rest.iter().any(|a| a == "--public") {
                     actions.push(MatchedAction::ExternalPublish);
@@ -1198,23 +1551,51 @@ fn resolve_betterleaks_bin() -> Option<PathBuf> {
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("wait_with_output failed: {e}"));
+            Ok(Some(status)) => {
+                let stdout = stdout_handle.join().unwrap_or_default();
+                let stderr = stderr_handle.join().unwrap_or_default();
+                return Ok(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
             }
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err("command timed out".to_string());
                 }
                 thread::sleep(Duration::from_millis(15));
             }
-            Err(e) => return Err(format!("try_wait failed: {e}")),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("try_wait failed: {e}"));
+            }
         }
     }
 }
@@ -1532,25 +1913,38 @@ fn check_public_push_sanitization_with(
     let diff_text = match diff_out {
         Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => {
-            let show_out = match Command::new("git")
+            let unpushed_out = Command::new("git")
                 .arg("-C")
                 .arg(repo)
-                .args(["show", "--no-color", "HEAD"])
+                .args(["log", "-p", "--no-color", "HEAD", "--not", "--remotes"])
                 .output()
-            {
-                Ok(out) => out,
-                Err(err) => {
-                    return Some(HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] git show HEAD を実行できません ({err}); public push サニタイズ検査が不能です (fail-closed)"
-                    )));
+                .ok();
+            match unpushed_out {
+                Some(out) if out.status.success() && !out.stdout.is_empty() => {
+                    String::from_utf8_lossy(&out.stdout).into_owned()
                 }
-            };
-            if !show_out.status.success() {
-                return Some(HookDecision::force_ask(
-                    "[policy-guard/Lean4] push 差分を取得できません; public push サニタイズ検査が不能です (fail-closed)",
-                ));
+                _ => {
+                    let show_out = match Command::new("git")
+                        .arg("-C")
+                        .arg(repo)
+                        .args(["show", "--no-color", "HEAD"])
+                        .output()
+                    {
+                        Ok(out) => out,
+                        Err(err) => {
+                            return Some(HookDecision::force_ask(format!(
+                                "[policy-guard/Lean4] git show HEAD を実行できません ({err}); public push サニタイズ検査が不能です (fail-closed)"
+                            )));
+                        }
+                    };
+                    if !show_out.status.success() {
+                        return Some(HookDecision::force_ask(
+                            "[policy-guard/Lean4] push 差分を取得できません; public push サニタイズ検査が不能です (fail-closed)",
+                        ));
+                    }
+                    String::from_utf8_lossy(&show_out.stdout).into_owned()
+                }
             }
-            String::from_utf8_lossy(&show_out.stdout).into_owned()
         }
     };
 
@@ -1813,6 +2207,7 @@ fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
                 has_lease = true;
             }
             if a == "--force"
+                || a == "--mirror"
                 || short_opt_has_flag(a, 'f', &['o'])
                 || a == "--delete"
                 || short_opt_has_flag(a, 'd', &['o'])
@@ -1877,9 +2272,56 @@ fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
     git_stdout(&repo, &["rev-parse", "--verify", &tracking_ref]).is_some()
 }
 
+fn extract_env_split_string(tokens: &[String]) -> Option<String> {
+    let mut idx = 1;
+    while idx < tokens.len() {
+        let arg = tokens[idx].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-S" || arg == "--split-string" {
+            return tokens.get(idx + 1).cloned();
+        }
+        if let Some(val) = arg.strip_prefix("--split-string=") {
+            return Some(val.to_string());
+        }
+        if let Some(val) = arg.strip_prefix("-S")
+            && !val.is_empty()
+        {
+            return Some(val.to_string());
+        }
+        if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    None
+}
+
+fn evaluate_nested(inner: &str, cwd: &Path, depth: u8) -> HookDecision {
+    if depth >= 4 {
+        HookDecision::force_ask(
+            "[policy-guard/Lean4] シェルのネスト深度が上限 (4) を超えました (fail-closed): 実行内容を確認してから許可してください",
+        )
+    } else {
+        evaluate_cmdline(inner, cwd, depth + 1)
+    }
+}
+
 fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecision {
     let mut best = HookDecision::allow();
     let mut current_cwd = initial_cwd.to_path_buf();
+
+    for sub_cmd in extract_command_substitutions(cmd_line) {
+        let sub_dec = evaluate_nested(&sub_cmd, &current_cwd, depth);
+        if sub_dec.kind > best.kind {
+            best = sub_dec;
+            if best.kind == DecisionKind::Deny {
+                return best;
+            }
+        }
+    }
 
     for seg in split_shell_segments(cmd_line) {
         let stripped = strip_command_prefixes(&seg.tokens);
@@ -1898,6 +2340,38 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
             continue;
         }
 
+        if cmd_base == "env"
+            && let Some(inner) = extract_env_split_string(stripped)
+        {
+            let sub_dec = evaluate_nested(&inner, &current_cwd, depth);
+            if sub_dec.kind > best.kind {
+                best = sub_dec;
+                if best.kind == DecisionKind::Deny {
+                    return best;
+                }
+            }
+            continue;
+        }
+
+        if cmd_base == "eval" {
+            let eval_args = if stripped.get(1).map(String::as_str) == Some("--") {
+                &stripped[2..]
+            } else {
+                &stripped[1..]
+            };
+            if !eval_args.is_empty() {
+                let joined = eval_args.join(" ");
+                let sub_dec = evaluate_nested(&joined, &current_cwd, depth);
+                if sub_dec.kind > best.kind {
+                    best = sub_dec;
+                    if best.kind == DecisionKind::Deny {
+                        return best;
+                    }
+                }
+            }
+            continue;
+        }
+
         if matches!(cmd_base, "sh" | "bash" | "dash" | "zsh") {
             let mut idx = 1;
             while idx < stripped.len() {
@@ -1907,13 +2381,7 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                 }
                 if a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c')) {
                     if let Some(inner) = stripped.get(idx + 1) {
-                        let sub_dec = if depth >= 4 {
-                            HookDecision::force_ask(
-                                "[policy-guard/Lean4] シェルのネスト深度が上限 (4) を超えました (fail-closed): 実行内容を確認してから許可してください",
-                            )
-                        } else {
-                            evaluate_cmdline(inner, &current_cwd, depth + 1)
-                        };
+                        let sub_dec = evaluate_nested(inner, &current_cwd, depth);
                         if sub_dec.kind > best.kind {
                             best = sub_dec;
                             if best.kind == DecisionKind::Deny {
@@ -2926,5 +3394,190 @@ mod tests {
             "--help"
         ]))
         .is_empty());
+    }
+
+    #[test]
+    fn detects_subshell_group_wrappers_and_command_substitutions() {
+        assert_eq!(
+            classify_cmd_line("(git push --force origin main)"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("{ git push --force origin main; }"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("! git push --force origin main"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("exec git reset --hard HEAD~1"),
+            vec![MatchedAction::HistoryRewrite]
+        );
+        assert_eq!(
+            classify_cmd_line("nohup time rm -rf ./important"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        // Parameter expansion ${VAR} must not split the token
+        assert_eq!(
+            classify_cmd_line("rm -rf ${TARGET_DIR}"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+
+        // Command substitutions unquoted and inside double quotes are extracted; single quotes are literal
+        assert_eq!(
+            extract_command_substitutions("echo $(rm -rf ./important)"),
+            vec!["rm -rf ./important".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions("echo \"$(git push --force)\""),
+            vec!["git push --force".to_string()]
+        );
+        assert_eq!(
+            extract_command_substitutions("echo `git reset --hard`"),
+            vec!["git reset --hard".to_string()]
+        );
+        assert!(extract_command_substitutions("echo '$(rm -rf /)'").is_empty());
+        assert!(extract_command_substitutions("echo \"\\$(rm -rf /)\"").is_empty());
+
+        // env -S and eval must not bypass evaluation
+        assert_eq!(
+            extract_env_split_string(&[
+                "env".into(),
+                "-S".into(),
+                "git push --force origin main".into(),
+            ]),
+            Some("git push --force origin main".to_string())
+        );
+        let dir = env::temp_dir();
+        let dec_env_s = evaluate_cmdline("env -S 'git push --force origin main'", &dir, 0);
+        assert_eq!(dec_env_s.kind, DecisionKind::ForceAsk);
+        let dec_eval = evaluate_cmdline("eval 'git push --force origin main'", &dir, 0);
+        assert_eq!(dec_eval.kind, DecisionKind::ForceAsk);
+        let dec_subst = evaluate_cmdline("echo \"$(rm -rf ./important)\"", &dir, 0);
+        assert_eq!(dec_subst.kind, DecisionKind::ForceAsk);
+    }
+
+    #[test]
+    fn cli_flag_parsing_blocks_bypasses_and_avoids_false_positives() {
+        // git push --mirror is a destructive force push and never recoverable
+        assert_eq!(
+            classify_cmd_line("git push --mirror origin"),
+            vec![MatchedAction::ForcePush]
+        );
+        let repo = init_temp_git_repo("mirror");
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap();
+        assert!(Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/feat/test", head.trim()])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(!is_force_push_recoverable(
+            &[
+                "git".into(),
+                "push".into(),
+                "--force-with-lease".into(),
+                "--mirror".into(),
+                "origin".into(),
+            ],
+            &repo
+        ));
+        let _ = fs::remove_dir_all(&repo);
+
+        // git tag / rebase option values must not trigger false positives
+        assert!(classify_cmd_line("git tag -mfix v1.0").is_empty());
+        assert!(classify_cmd_line("git tag -m -f v1.0").is_empty());
+        assert!(classify_cmd_line("git rebase -xhi origin/main").is_empty());
+        assert_eq!(
+            classify_cmd_line("git tag -f -m msg v1.0"),
+            vec![MatchedAction::HistoryRewrite]
+        );
+
+        // cargo toolchain selector and global value options must not bypass publish
+        assert_eq!(
+            classify_cmd_line("cargo +nightly publish"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_cmd_line("cargo -C crates/foo publish"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_cmd_line("cargo publish --token -h"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_cmd_line("cargo publish --token -n"),
+            vec![MatchedAction::ExternalPublish]
+        );
+
+        // npm global value options must not bypass publish
+        assert_eq!(
+            classify_cmd_line("npm --prefix ./pkg publish"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_cmd_line("npm publish --tag --dry-run"),
+            vec![MatchedAction::ExternalPublish]
+        );
+
+        // gh global value options (-R / --hostname) must not bypass repo edit/create/gist
+        assert_eq!(
+            classify_cmd_line("gh -R owner/repo repo edit --visibility public"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_cmd_line("gh --hostname github.com gist create notes.md"),
+            vec![MatchedAction::ExternalPublish]
+        );
+
+        // rm -rf /tmp/$VAR and /tmp/* are not safe tmp targets
+        assert_eq!(
+            classify_cmd_line("rm -rf /tmp/$DIR"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("rm -rf /tmp/*"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(classify_cmd_line("rm -rf /tmp/scratch-*").is_empty());
+    }
+
+    #[test]
+    fn run_with_timeout_handles_large_output_without_pipe_deadlock() {
+        // Produce >128 KiB (>64 KiB Linux pipe buffer) on stdout and stderr
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "python3 -c 'import sys; sys.stdout.write(\"a\"*131072); sys.stderr.write(\"b\"*131072)'",
+        ]);
+        let out = run_with_timeout(&mut cmd, Duration::from_secs(5))
+            .expect("large output must not deadlock");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 131_072);
+        assert_eq!(out.stderr.len(), 131_072);
+    }
+
+    #[test]
+    fn public_push_sanitization_checks_all_unpushed_commits_without_upstream() {
+        let repo = make_temp_git_repo("pub-unpushed");
+        fs::write(repo.join(".betterleaks.toml"), "title = \"test\"\n").unwrap();
+        let fake_home = Path::new("/home").join("testuser");
+        let leaked_line = format!("{}/secret.txt\n", fake_home.display());
+        fs::write(repo.join("first.txt"), leaked_line).unwrap();
+        assert!(run_git(&repo, &["add", ".betterleaks.toml", "first.txt"]).status.success());
+        assert!(run_git(&repo, &["commit", "-q", "-m", "commit 1 with leak"]).status.success());
+
+        // Second commit is completely clean, so `git show HEAD` alone would miss commit 1
+        fs::write(repo.join("second.txt"), "clean\n").unwrap();
+        assert!(run_git(&repo, &["add", "second.txt"]).status.success());
+        assert!(run_git(&repo, &["commit", "-q", "-m", "commit 2 clean"]).status.success());
+
+        let dec = check_public_push_sanitization_with(&repo, Some(&fake_home))
+            .expect("earlier unpushed commit leak must be caught");
+        assert!(matches!(dec.kind, DecisionKind::Deny | DecisionKind::ForceAsk));
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }
