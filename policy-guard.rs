@@ -210,21 +210,30 @@ fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> 
     )
 }
 
+fn resolve_betterleaks_in_home(home: &Path) -> Option<PathBuf> {
+    let local_bin = home.join(".local/bin/betterleaks");
+    if is_executable_file(&local_bin) {
+        return Some(local_bin);
+    }
+    let go_root = home.join(".local/share/mise/installs/go");
+    if let Ok(entries) = fs::read_dir(&go_root) {
+        let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        versions.sort();
+        for dir in versions.into_iter().rev() {
+            let candidate = dir.join("bin/betterleaks");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_betterleaks_bin() -> Option<PathBuf> {
     if let Some(in_path) = find_in_path("betterleaks") {
         return Some(in_path);
     }
-    if let Some(home) = home_dir() {
-        let mise_bin = home.join(".local/share/mise/installs/go/1.26.11/bin/betterleaks");
-        if mise_bin.is_file() {
-            return Some(mise_bin);
-        }
-        let local_bin = home.join(".local/bin/betterleaks");
-        if local_bin.is_file() {
-            return Some(local_bin);
-        }
-    }
-    None
+    home_dir().and_then(|home| resolve_betterleaks_in_home(&home))
 }
 
 fn resolve_betterleaks_config(repo: &Path) -> Option<PathBuf> {
@@ -546,6 +555,21 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("failed to run git {}: {e}", args.join(" ")))
 }
 
+/// Extract only added lines (`+` excluding `+++` headers) from unified git diff output,
+/// so removing a forbidden pattern or touching nearby context does not trigger false positives.
+fn extract_added_diff_lines(diff_text: &str) -> String {
+    let mut out = String::new();
+    for line in diff_text.lines() {
+        if let Some(added) = line.strip_prefix('+')
+            && !line.starts_with("+++")
+        {
+            out.push_str(added);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
     let inside = match run_git(repo, &["rev-parse", "--is-inside-work-tree"]) {
         Ok(out) => out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true",
@@ -615,7 +639,9 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
     };
     match run_git(repo, diff_args) {
         Ok(out) if out.status.success() => {
-            scan_corpus.push_str(&String::from_utf8_lossy(&out.stdout));
+            scan_corpus.push_str(&extract_added_diff_lines(&String::from_utf8_lossy(
+                &out.stdout,
+            )));
         }
         Ok(out) => {
             notes.push(format!(
@@ -634,8 +660,11 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
         && let Ok(out) = run_git(repo, &["diff", "--no-color"])
         && out.status.success()
     {
-        scan_corpus.push('\n');
-        scan_corpus.push_str(&String::from_utf8_lossy(&out.stdout));
+        let added = extract_added_diff_lines(&String::from_utf8_lossy(&out.stdout));
+        if !added.is_empty() {
+            scan_corpus.push('\n');
+            scan_corpus.push_str(&added);
+        }
     }
 
     if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])
@@ -978,5 +1007,51 @@ mod tests {
             ..CliConfig::default()
         };
         assert!(!resolve_different_harness(&same_harness_cfg));
+    }
+
+    #[test]
+    fn extracts_only_added_lines_from_git_diff() {
+        let leaked = ["/", "home", "/example/secret.txt"].concat();
+        let diff = format!(
+            "--- a/config.txt\n+++ b/config.txt\n@@ -1,2 +1,2 @@\n {leaked}\n-{leaked}\n+sanitized_path\n"
+        );
+        let added = extract_added_diff_lines(&diff);
+        assert_eq!(added, "sanitized_path\n");
+        assert!(!added.contains(&leaked));
+
+        let diff_adding = format!("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n+{leaked}\n");
+        assert!(extract_added_diff_lines(&diff_adding).contains(&leaked));
+    }
+
+    #[test]
+    fn resolves_betterleaks_dynamically_from_mise_go_installs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = make_temp_dir("mise-bl");
+        assert_eq!(resolve_betterleaks_in_home(&home), None);
+
+        let go_bin_dir = home.join(".local/share/mise/installs/go/1.99.0/bin");
+        fs::create_dir_all(&go_bin_dir).unwrap();
+        let bl = go_bin_dir.join("betterleaks");
+        fs::write(&bl, "#!/bin/sh\nexit 0\n").unwrap();
+        // Non-executable file must be ignored
+        assert_eq!(resolve_betterleaks_in_home(&home), None);
+
+        let mut perms = fs::metadata(&bl).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bl, perms).unwrap();
+        assert_eq!(resolve_betterleaks_in_home(&home), Some(bl));
+
+        // ~/.local/bin/betterleaks takes priority when executable
+        let local_dir = home.join(".local/bin");
+        fs::create_dir_all(&local_dir).unwrap();
+        let local_bl = local_dir.join("betterleaks");
+        fs::write(&local_bl, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut lperms = fs::metadata(&local_bl).unwrap().permissions();
+        lperms.set_mode(0o755);
+        fs::set_permissions(&local_bl, lperms).unwrap();
+        assert_eq!(resolve_betterleaks_in_home(&home), Some(local_bl));
+
+        let _ = fs::remove_dir_all(&home);
     }
 }
