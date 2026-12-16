@@ -69,9 +69,12 @@ private partial def parseArgs (args : List String) (act : Option Action) (facts 
   | [] => .ok (act, facts)
   | "-h" :: _ | "--help" :: _ => .ok (none, facts)
   | "--action" :: val :: rest =>
-    match parseAction val with
-    | some a => parseArgs rest (some a) facts
-    | none => .error s!"unknown action: {val}"
+    if act.isSome then
+      .error "duplicate --action flag"
+    else
+      match parseAction val with
+      | some a => parseArgs rest (some a) facts
+      | none => .error s!"unknown action: {val}"
   | ["--action"] => .error "missing value for --action"
   | "--public" :: rest => parseArgs rest act { facts with repoIsPublic := true }
   | "--betterleaks-passed" :: rest => parseArgs rest act { facts with betterleaksPassed := true }

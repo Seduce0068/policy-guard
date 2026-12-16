@@ -11,7 +11,14 @@ import PolicyGuard
 #print axioms PolicyGuard.test_change_requires_expectations_intact
 #print axioms PolicyGuard.prApproveOrMerge_requires_different_harness
 #print axioms PolicyGuard.public_commitPush_no_betterleaks_denies
+#print axioms PolicyGuard.deploy_requires_tests
+#print axioms PolicyGuard.deploy_requires_betterleaks
+#print axioms PolicyGuard.deploy_requires_human
+#print axioms PolicyGuard.externalPublish_requires_human
+#print axioms PolicyGuard.mcpAdd_requires_human
 #print axioms PolicyGuard.deploy_no_betterleaks_denies
+#print axioms PolicyGuard.deploy_without_tests_not_allowed
+#print axioms PolicyGuard.deploy_without_human_not_allowed
 #print axioms PolicyGuard.forcePush_without_human_or_recoverable_not_allowed
 #print axioms PolicyGuard.destructiveDelete_without_human_or_recoverable_not_allowed
 #print axioms PolicyGuard.historyRewrite_without_human_or_recoverable_not_allowed

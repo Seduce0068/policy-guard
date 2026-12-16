@@ -170,11 +170,48 @@ theorem public_commitPush_no_betterleaks_denies (f : Facts) :
   unfold decide missingFacts
   simp [hpub, hbl]
 
+theorem deploy_requires_tests (f : Facts) :
+    allowed .deploy f = true → f.testsPassed = true := by
+  unfold allowed missingFacts
+  cases f.testsPassed <;> cases f.betterleaksPassed <;> cases f.humanApproved <;> simp
+
+theorem deploy_requires_betterleaks (f : Facts) :
+    allowed .deploy f = true → f.betterleaksPassed = true := by
+  unfold allowed missingFacts
+  cases f.testsPassed <;> cases f.betterleaksPassed <;> cases f.humanApproved <;> simp
+
+theorem deploy_requires_human (f : Facts) :
+    allowed .deploy f = true → f.humanApproved = true := by
+  unfold allowed missingFacts
+  cases f.testsPassed <;> cases f.betterleaksPassed <;> cases f.humanApproved <;> simp
+
+theorem externalPublish_requires_human (f : Facts) :
+    allowed .externalPublish f = true → f.humanApproved = true := by
+  unfold allowed missingFacts
+  cases f.humanApproved <;> simp
+
+theorem mcpAdd_requires_human (f : Facts) :
+    allowed .mcpAdd f = true → f.humanApproved = true := by
+  unfold allowed missingFacts
+  cases f.humanApproved <;> simp
+
 theorem deploy_no_betterleaks_denies (f : Facts) :
     f.betterleaksPassed = false → decide .deploy f = .deny := by
   intro hbl
   unfold decide missingFacts
   cases f.testsPassed <;> simp [hbl]
+
+theorem deploy_without_tests_not_allowed (f : Facts) :
+    f.testsPassed = false → decide .deploy f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  cases f.betterleaksPassed <;> cases f.humanApproved <;> simp [h]
+
+theorem deploy_without_human_not_allowed (f : Facts) :
+    f.humanApproved = false → decide .deploy f ≠ .allow := by
+  intro h
+  unfold decide missingFacts
+  cases f.testsPassed <;> cases f.betterleaksPassed <;> simp [h]
 
 theorem forcePush_without_human_or_recoverable_not_allowed (f : Facts) :
     f.humanApproved = false → f.recoverable = false → decide .forcePush f ≠ .allow := by
