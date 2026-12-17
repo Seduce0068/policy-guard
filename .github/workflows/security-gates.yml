@@ -66,7 +66,16 @@ jobs:
             /^\+[^+]/ { line=substr($0,2); if (line !~ /hygiene-allow:/) print c ":" f ":" line }
           ')"
           [ -z "$ADDED" ] && exit 0
-          if hit="$(printf '%s\n' "$ADDED" | grep -En "$GENERIC" | cut -d: -f1-3 | head -n 10)" && [ -n "$hit" ]; then
+          set +e
+          raw_hit="$(grep -En -m 10 "$GENERIC" <<< "$ADDED")"
+          grep_rc=$?
+          set -e
+          if [ "$grep_rc" -gt 1 ]; then
+            echo "::error::PII grep failed (exit $grep_rc)"
+            exit 1
+          fi
+          if [ -n "$raw_hit" ]; then
+            hit="$(cut -d: -f1-3 <<< "$raw_hit")"
             echo "::error::汎用 PII パターンを検知しました:"
             echo "$hit"
             exit 1
@@ -76,12 +85,23 @@ jobs:
             trap 'rm -f "$PAT_FILE"' EXIT
             printf '%s\n' "$SECRET_PATTERNS" | grep -Ev '^\s*(#|$)' > "$PAT_FILE" || true
             if [ -s "$PAT_FILE" ]; then
-              if hit="$(printf '%s\n' "$ADDED" | grep -Enf "$PAT_FILE" | cut -d: -f1-3 | head -n 10)" && [ -n "$hit" ]; then
+              set +e
+              raw_hit="$(grep -En -m 10 -f "$PAT_FILE" <<< "$ADDED")"
+              grep_rc=$?
+              set -e
+              if [ "$grep_rc" -gt 1 ]; then
+                echo "::error::固有 PII grep failed (exit $grep_rc)"
+                exit 1
+              fi
+              if [ -n "$raw_hit" ]; then
+                hit="$(cut -d: -f1-3 <<< "$raw_hit")"
                 echo "::error::固有 PII パターンを検知しました（一致文字列は非表示）:"
                 echo "$hit"
                 exit 1
               fi
             fi
+          else
+            echo "::warning::HYGIENE_PII_PATTERNS is not set; project-specific PII patterns are skipped"
           fi
 
       - name: Setup Go

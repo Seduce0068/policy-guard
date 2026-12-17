@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ALLOWED_EMAIL_REGEX="${HYGIENE_ALLOWED_EMAIL_REGEX:-^[0-9]+\+[^@]+@users\.noreply\.github\.com$}"
+ALLOWED_EMAIL_REGEX="${HYGIENE_ALLOWED_EMAIL_REGEX:-^[0-9]+\+[^@]+@users\.noreply\.github\.com$|^noreply@github\.com$}"
 LOCAL_PII_FILE="${HYGIENE_PII_PATTERNS_FILE:-$HOME/.config/git-hygiene/pii-patterns.txt}"
 GENERIC_PII_REGEX='(/home/[a-zA-Z0-9._-]+/|/Users/[a-zA-Z0-9._-]+/|[a-zA-Z0-9._-]+\.ts\.net)'
 
@@ -48,7 +48,7 @@ added_lines="$(git diff --cached --unified=0 --diff-filter=ACMR -- . | awk '
 ')"
 
 if [[ -n "$added_lines" ]]; then
-  if hit="$(printf '%s\n' "$added_lines" | grep -En "$GENERIC_PII_REGEX" | cut -d: -f1,2 | head -n 5)" && [[ -n "$hit" ]]; then
+  if hit="$(grep -En -m 5 "$GENERIC_PII_REGEX" <<< "$added_lines" | cut -d: -f1,2)" && [[ -n "$hit" ]]; then
     err "汎用 PII パターン（ローカルパス / tailnet 形式等）を検知しました:"
     printf '%s\n' "$hit" >&2
     exit 1
@@ -59,7 +59,7 @@ if [[ -n "$added_lines" ]]; then
     exit 1
   fi
   if grep -Eqv '^\s*(#|$)' "$LOCAL_PII_FILE"; then
-    if hit="$(printf '%s\n' "$added_lines" | grep -Enf <(grep -Ev '^\s*(#|$)' "$LOCAL_PII_FILE") | cut -d: -f1,2 | head -n 5)" && [[ -n "$hit" ]]; then
+    if hit="$(grep -En -m 5 -f <(grep -Ev '^\s*(#|$)' "$LOCAL_PII_FILE") <<< "$added_lines" | cut -d: -f1,2)" && [[ -n "$hit" ]]; then
       err "固有 PII パターンを検知しました（一致文字列は非表示）:"
       printf '%s\n' "$hit" >&2
       exit 1
