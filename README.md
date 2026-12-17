@@ -3,9 +3,12 @@
 Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
 (pure Lean 4 std, zero Mathlib, zero external Rust crates).
 
+See [AGENTS.md](AGENTS.md) for the contributor/agent specification of the Lean 4
+guard rules, theorem maintenance discipline, and verification checklist.
+
 ## Files
 
-- `PolicyGuard.lean`: `Action`, `Decision` (`allow` / `forceAsk` / `deny`),
+- `PolicyGuard.lean`: `Action` (13 variants), `Decision` (`allow` / `forceAsk` / `deny`),
   `Facts` (including `recoverable : Bool`), `missingFacts`, `allowed`, `decide`,
   and 32 formal safety theorems.
 - `CheckAxioms.lean`: runs `#print axioms` on all 32 theorems to verify zero
@@ -29,6 +32,10 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
   effects it actually classifies (`externalPublish`) strictly `humanApproved`.
   Operations it does not classify (e.g. `deploy`, `secretExport`, `paidAction`,
   `mcpAdd`) are not gated by this hook.
+- `.githooks/{pre-commit,pre-push}`: fail-closed local hygiene hooks checking
+  noreply git identity, generic/local PII patterns, and `betterleaks`
+  (resolving `betterleaks` via `PATH`, `~/.local/bin`, `~/.local/share/mise/shims`,
+  or `mise which betterleaks`).
 
 ## Build & Formal Verification
 
@@ -39,6 +46,7 @@ cd /path/to/policy-guard
 tail -n +2 policy-guard.rs > /tmp/policy-guard.rs
 rustc --edition 2024 -D warnings --test /tmp/policy-guard.rs -o /tmp/policy-guard-test && /tmp/policy-guard-test
 rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test && /tmp/agy-policy-hook-test
+bash -n .githooks/pre-commit .githooks/pre-push
 ```
 
 Expected `#print axioms` output is limited to the CI allowlist (`propext`,
@@ -76,11 +84,14 @@ policy-guard --action prApproveOrMerge --executor-harness agy --pr-author-harnes
 policy-guard --action prApproveOrMerge
 ```
 
-Exit codes:
+### Exit Codes & Hook Protocol
 
-- `0`: allowed (`"decision":"allow"`, `"allowed":true`)
-- `1`: blocked (`"decision":"force_ask"` or `"deny"`, `"allowed":false`, with `missing_facts` listed in JSON output)
-- `2`: invocation or configuration error
+- `policy-guard` / `policy-guard-lean`:
+  - `0`: allowed (`"decision":"allow"`, `"allowed":true`)
+  - `1`: blocked (`"decision":"force_ask"` or `"deny"`, `"allowed":false`, with `missing_facts` listed in JSON output)
+  - `2`: invocation or configuration error (missing/unknown `--action`, unknown flag, duplicate `--action`)
+- `agy-policy-hook` (Antigravity `PreToolUse` JSON protocol):
+  - Always exits `0` and writes `{"decision":"allow"}`, `{"decision":"force_ask","reason":"..."}`, or `{"decision":"deny","reason":"..."}` to stdout (failing closed to `force_ask` on unreadable or malformed stdin).
 
 ## Formal Verification Maintenance Rules
 

@@ -118,6 +118,33 @@ jobs:
           test "$rc" -eq 1
           echo "$out" | grep -q '"decision":"force_ask"'
 
+          # 12. deploy without --betterleaks-passed yields hard deny (exit 1)
+          set +e
+          out="$("$BIN" --action deploy --tests-passed --human-approved)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"decision":"deny"'
+
+          # 13. commitPush with --test-files-changed but missing --expectations-intact yields force_ask (exit 1)
+          set +e
+          out="$("$BIN" --action commitPush --test-files-changed)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"decision":"force_ask"'
+          echo "$out" | grep -q '"expectationsIntact"'
+
+          # 14. Invocation errors return exit code 2 (fail-closed)
+          for bad_args in "" "--action nonexistentAction" "--action readOnly --unknown-flag" "--action readOnly --action deploy"; do
+            set +e
+            # shellcheck disable=SC2086
+            "$BIN" $bad_args >/dev/null 2>&1
+            rc=$?
+            set -e
+            test "$rc" -eq 2
+          done
+
   rust-check:
     name: Rust Strict Build & Unit Tests
     runs-on: ubuntu-latest
@@ -147,3 +174,29 @@ jobs:
           /tmp/policy-guard --help > /dev/null
           /tmp/policy-guard-test
           /tmp/agy-policy-hook-test
+
+      - name: Rust CLI & Hook Smoke Tests
+        run: |
+          set -euo pipefail
+
+          # policy-guard wrapper returns exit code 2 on missing or unknown action
+          set +e
+          /tmp/policy-guard >/dev/null 2>&1
+          rc_missing=$?
+          /tmp/policy-guard --action nonexistentAction >/dev/null 2>&1
+          rc_unknown=$?
+          set -e
+          test "$rc_missing" -eq 2
+          test "$rc_unknown" -eq 2
+
+          # agy-policy-hook allows safe read-only command
+          out_allow="$(printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}}}' | /tmp/agy-policy-hook)"
+          test "$out_allow" = '{"decision":"allow"}'
+
+          # agy-policy-hook blocks force push to main (force_ask)
+          out_fp="$(printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"git push --force origin main"}}}' | /tmp/agy-policy-hook)"
+          echo "$out_fp" | grep -q '"decision":"force_ask"'
+
+          # agy-policy-hook fails closed on malformed JSON input
+          out_bad="$(printf '%s' '{not-valid-json' | /tmp/agy-policy-hook)"
+          echo "$out_bad" | grep -q '"decision":"force_ask"'
