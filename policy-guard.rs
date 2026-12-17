@@ -1,4 +1,5 @@
 #!/usr/bin/env rust-script
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Policy guardrail wrapper around the Lean 4 formal verifier (`policy-guard-lean`).
 //!
 //! Collects deterministic facts from a target repository (`betterleaks` secret scan,
@@ -80,7 +81,7 @@ Options:
   --expectations-intact    Assert test expectations/assertions were not weakened
   --human-approved         Assert explicit human approval is present
   --different-harness      Assert executor and PR author harnesses differ
-  --recoverable            Assert action was verified as mechanically recoverable
+  --recoverable            Caller-attested: assert action was verified as mechanically recoverable
   --executor-harness <name>  Executing harness name (e.g. dsh, opencode, agy)
   --pr-author-harness <name> PR author harness name (e.g. gemini)
   -h, --help               Show this help message"
@@ -159,6 +160,10 @@ fn is_executable_file(path: &Path) -> bool {
 fn find_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
+        // SAFETY: reject relative/empty PATH entries to prevent cwd hijacking.
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(bin_name);
         if is_executable_file(&candidate) {
             return Some(candidate);
@@ -181,13 +186,6 @@ fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> 
         let p = PathBuf::from(env_p);
         if p.is_file() {
             return Ok(p);
-        }
-    }
-
-    if let Ok(cwd) = env::current_dir() {
-        let local = cwd.join(".lake/build/bin/policy-guard-lean");
-        if local.is_file() {
-            return Ok(local);
         }
     }
 
@@ -616,16 +614,29 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
         }
     }
 
-    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])
-        && out.status.success()
-    {
-        for raw in out.stdout.split(|&b| b == 0) {
-            if !raw.is_empty() {
-                let path = String::from_utf8_lossy(raw).into_owned();
-                if !changed_files.iter().any(|f| f == &path) {
-                    changed_files.push(path);
+    let mut untracked_raw: Vec<Vec<u8>> = Vec::new();
+    match run_git(repo, &["ls-files", "--others", "--exclude-standard", "-z"]) {
+        Ok(out) if out.status.success() => {
+            for raw in out.stdout.split(|&b| b == 0) {
+                if !raw.is_empty() {
+                    untracked_raw.push(raw.to_vec());
+                    let path = String::from_utf8_lossy(raw).into_owned();
+                    if !changed_files.iter().any(|f| f == &path) {
+                        changed_files.push(path);
+                    }
                 }
             }
+        }
+        Ok(out) => {
+            notes.push(format!(
+                "git ls-files failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+            return (false, false);
+        }
+        Err(err) => {
+            notes.push(err);
+            return (false, false);
         }
     }
 
@@ -667,29 +678,36 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
         }
     }
 
-    if let Ok(out) = run_git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])
-        && out.status.success()
-    {
-        for raw in out.stdout.split(|&b| b == 0) {
-            if raw.is_empty() {
-                continue;
-            }
-            let rel = Path::new(OsStr::from_bytes(raw));
-            let full = repo.join(rel);
-            if let Ok(meta) = fs::symlink_metadata(&full)
-                && meta.is_file()
-                && meta.len() <= 1_048_576
-                && let Ok(bytes) = fs::read(&full)
-                && !bytes.contains(&0)
-            {
+    let mut untracked_skipped = false;
+    for raw in &untracked_raw {
+        let rel = Path::new(OsStr::from_bytes(raw));
+        let full = repo.join(rel);
+        let scannable = fs::symlink_metadata(&full)
+            .map(|meta| meta.is_file() && meta.len() <= 1_048_576)
+            .unwrap_or(false);
+        if !scannable {
+            untracked_skipped = true;
+            continue;
+        }
+        match fs::read(&full) {
+            Ok(bytes) if !bytes.contains(&0) => {
                 scan_corpus.push('\n');
                 scan_corpus.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            _ => {
+                untracked_skipped = true;
             }
         }
     }
 
     let patterns = build_forbidden_patterns();
-    let mut clean = true;
+    let mut clean = !untracked_skipped;
+    if untracked_skipped {
+        notes.push(
+            "some untracked files could not be scanned (too large, binary, symlink, or unreadable); failing closed"
+                .to_string(),
+        );
+    }
     for (pat, kind) in &patterns {
         if scan_corpus.contains(pat.as_str()) {
             notes.push(format!("sanitization hit ({kind}) in git diff/untracked files"));
