@@ -101,6 +101,9 @@ where
                 return Ok(cfg);
             }
             "--action" => {
+                if cfg.action.is_some() {
+                    return Err("duplicate --action flag".to_string());
+                }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --action".to_string())?;
@@ -174,17 +177,20 @@ fn find_in_path(bin_name: &str) -> Option<PathBuf> {
 
 fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> {
     if let Some(p) = override_path {
-        if p.is_file() {
+        if is_executable_file(p) {
             return Ok(p.clone());
         }
-        return Err(format!("--lean-bin path does not exist: {}", p.display()));
+        return Err(format!(
+            "--lean-bin path does not exist or is not executable: {}",
+            p.display()
+        ));
     }
 
     if let Ok(env_p) = env::var("POLICY_GUARD_LEAN_BIN")
         && !env_p.is_empty()
     {
         let p = PathBuf::from(env_p);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Ok(p);
         }
     }
@@ -193,7 +199,7 @@ fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> 
         let workspace_bin = home.join(
             "document/deepseek-harness/default-workspace/policy-guard/.lake/build/bin/policy-guard-lean",
         );
-        if workspace_bin.is_file() {
+        if is_executable_file(&workspace_bin) {
             return Ok(workspace_bin);
         }
     }
@@ -454,6 +460,7 @@ fn build_forbidden_patterns() -> Vec<(String, String)> {
 
     for u in users {
         patterns.push((format!("/home/{u}"), "home_user_path".to_string()));
+        patterns.push((format!("/Users/{u}"), "home_user_path".to_string()));
     }
 
     let model_dash = ["SM", "-", "S948", "Q"].concat();
@@ -736,6 +743,33 @@ fn escape_json(s: &str) -> String {
     out
 }
 
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":");
+    let idx = json.find(&needle)? + needle.len();
+    let rest = json[idx..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => {
+                let esc = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
 fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     let needle = format!("\"{key}\":");
     let idx = json.find(&needle)? + needle.len();
@@ -865,6 +899,24 @@ fn run() -> Result<i32, String> {
     let lean_stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let is_allowed = extract_json_bool(&lean_stdout, "allowed")
         .ok_or_else(|| format!("unexpected JSON from policy-guard-lean: {lean_stdout}"))?;
+    let decision = match extract_json_string(&lean_stdout, "decision") {
+        Some(d) if matches!(d.as_str(), "allow" | "force_ask" | "deny") => d,
+        Some(_) => {
+            return Err(format!(
+                "unexpected decision from policy-guard-lean: {lean_stdout}"
+            ));
+        }
+        None => {
+            facts.notes.push(
+                "policy-guard-lean omitted decision field; rebuild with `lake build`".to_string(),
+            );
+            if is_allowed {
+                "allow".to_string()
+            } else {
+                "force_ask".to_string()
+            }
+        }
+    };
     let missing_facts = extract_json_string_array(&lean_stdout, "missing_facts")
         .ok_or_else(|| format!("unexpected missing_facts from policy-guard-lean: {lean_stdout}"))?;
 
@@ -882,7 +934,8 @@ fn run() -> Result<i32, String> {
         .join(",");
 
     println!(
-        "{{\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{},\"different_harness\":{},\"recoverable\":{}}},\"notes\":[{}]}}",
+        "{{\"decision\":\"{}\",\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{},\"different_harness\":{},\"recoverable\":{}}},\"notes\":[{}]}}",
+        escape_json(&decision),
         is_allowed,
         missing_json,
         escape_json(action),
@@ -1071,5 +1124,24 @@ mod tests {
         assert_eq!(resolve_betterleaks_in_home(&home), Some(local_bl));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rejects_duplicate_action_flag() {
+        let err = parse_args(
+            ["--action", "readOnly", "--action", "forcePush"].map(String::from),
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate --action"));
+    }
+
+    #[test]
+    fn extracts_decision_string_from_lean_json() {
+        let json = r#"{"decision":"force_ask","allowed":false,"missing_facts":["humanApproved"]}"#;
+        assert_eq!(
+            extract_json_string(json, "decision").as_deref(),
+            Some("force_ask")
+        );
+        assert_eq!(extract_json_string(json, "missing"), None);
     }
 }

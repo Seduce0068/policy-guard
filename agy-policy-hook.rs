@@ -339,23 +339,108 @@ struct Segment {
     tokens: Vec<String>,
 }
 
+fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            return (out, i + 1);
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            let esc = chars[i + 1];
+            i += 2;
+            match esc {
+                '\'' => out.push('\''),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'a' => out.push('\x07'),
+                'b' => out.push('\x08'),
+                'e' | 'E' => out.push('\x1b'),
+                'f' => out.push('\x0c'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'v' => out.push('\x0b'),
+                'x' => {
+                    let mut hex = String::new();
+                    while i < chars.len() && hex.len() < 2 && chars[i].is_ascii_hexdigit() {
+                        hex.push(chars[i]);
+                        i += 1;
+                    }
+                    if let Ok(val) = u8::from_str_radix(&hex, 16) {
+                        out.push(val as char);
+                    }
+                }
+                'u' | 'U' => {
+                    let max_len = if esc == 'u' { 4 } else { 8 };
+                    let mut hex = String::new();
+                    while i < chars.len() && hex.len() < max_len && chars[i].is_ascii_hexdigit() {
+                        hex.push(chars[i]);
+                        i += 1;
+                    }
+                    if let Ok(val) = u32::from_str_radix(&hex, 16)
+                        && let Some(ch) = char::from_u32(val)
+                    {
+                        out.push(ch);
+                    }
+                }
+                '0'..='7' => {
+                    let mut oct = String::new();
+                    oct.push(esc);
+                    while i < chars.len() && oct.len() < 3 && matches!(chars[i], '0'..='7') {
+                        oct.push(chars[i]);
+                        i += 1;
+                    }
+                    if let Ok(val) = u8::from_str_radix(&oct, 8) {
+                        out.push(val as char);
+                    }
+                }
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    (out, i)
+}
+
 fn split_shell_segments(cmd: &str) -> Vec<Segment> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut segments: Vec<Segment> = Vec::new();
     let mut current_tokens: Vec<String> = Vec::new();
     let mut current_tok = String::new();
     let mut in_token = false;
+    let mut tok_had_quotes = false;
+    let mut skip_next_redirect_target = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut i = 0;
 
-    let flush_tok = |tok: &mut String, active: &mut bool, tokens: &mut Vec<String>| {
+    let flush_tok = |tok: &mut String,
+                     active: &mut bool,
+                     had_quotes: &mut bool,
+                     skip_redir: &mut bool,
+                     tokens: &mut Vec<String>| {
         if *active || !tok.is_empty() {
-            tokens.push(std::mem::take(tok));
+            let val = std::mem::take(tok);
             *active = false;
+            *had_quotes = false;
+            if *skip_redir {
+                *skip_redir = false;
+            } else {
+                tokens.push(val);
+            }
         }
     };
-    let flush_seg = |tokens: &mut Vec<String>, segments: &mut Vec<Segment>| {
+    let flush_seg = |tokens: &mut Vec<String>,
+                     skip_redir: &mut bool,
+                     segments: &mut Vec<Segment>| {
+        *skip_redir = false;
         if !tokens.is_empty() {
             segments.push(Segment {
                 tokens: std::mem::take(tokens),
@@ -403,6 +488,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             }
             '\\' => {
                 in_token = true;
+                tok_had_quotes = true;
                 if i + 1 < chars.len() {
                     let next = chars[i + 1];
                     if next != '\n' {
@@ -416,25 +502,73 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '\'' => {
                 in_single = true;
                 in_token = true;
+                tok_had_quotes = true;
                 i += 1;
             }
             '"' => {
                 in_double = true;
                 in_token = true;
+                tok_had_quotes = true;
                 i += 1;
             }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '\'' => {
+                in_token = true;
+                tok_had_quotes = true;
+                let (decoded, next_i) = decode_ansi_c_quote(&chars, i + 2);
+                current_tok.push_str(&decoded);
+                i = next_i;
+            }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '"' => {
+                in_double = true;
+                in_token = true;
+                tok_had_quotes = true;
+                i += 2;
+            }
             ' ' | '\t' | '\r' => {
-                flush_tok(&mut current_tok, &mut in_token, &mut current_tokens);
+                flush_tok(
+                    &mut current_tok,
+                    &mut in_token,
+                    &mut tok_had_quotes,
+                    &mut skip_next_redirect_target,
+                    &mut current_tokens,
+                );
                 i += 1;
             }
             ';' | '\n' => {
-                flush_tok(&mut current_tok, &mut in_token, &mut current_tokens);
-                flush_seg(&mut current_tokens, &mut segments);
+                flush_tok(
+                    &mut current_tok,
+                    &mut in_token,
+                    &mut tok_had_quotes,
+                    &mut skip_next_redirect_target,
+                    &mut current_tokens,
+                );
+                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
                 i += 1;
             }
+            '&' if i + 1 < chars.len() && chars[i + 1] == '>' => {
+                flush_tok(
+                    &mut current_tok,
+                    &mut in_token,
+                    &mut tok_had_quotes,
+                    &mut skip_next_redirect_target,
+                    &mut current_tokens,
+                );
+                if i + 2 < chars.len() && chars[i + 2] == '>' {
+                    i += 3;
+                } else {
+                    i += 2;
+                }
+                skip_next_redirect_target = true;
+            }
             '&' => {
-                flush_tok(&mut current_tok, &mut in_token, &mut current_tokens);
-                flush_seg(&mut current_tokens, &mut segments);
+                flush_tok(
+                    &mut current_tok,
+                    &mut in_token,
+                    &mut tok_had_quotes,
+                    &mut skip_next_redirect_target,
+                    &mut current_tokens,
+                );
+                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
                 if i + 1 < chars.len() && chars[i + 1] == '&' {
                     i += 2;
                 } else {
@@ -442,17 +576,72 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 }
             }
             '|' => {
-                flush_tok(&mut current_tok, &mut in_token, &mut current_tokens);
-                flush_seg(&mut current_tokens, &mut segments);
+                flush_tok(
+                    &mut current_tok,
+                    &mut in_token,
+                    &mut tok_had_quotes,
+                    &mut skip_next_redirect_target,
+                    &mut current_tokens,
+                );
+                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
                 if i + 1 < chars.len() && chars[i + 1] == '|' {
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
+            '<' | '>' if i + 1 < chars.len() && chars[i + 1] == '(' => {
+                // Process substitution `<(...)` / `>(...)`: split so the inner command is evaluated.
+                flush_tok(
+                    &mut current_tok,
+                    &mut in_token,
+                    &mut tok_had_quotes,
+                    &mut skip_next_redirect_target,
+                    &mut current_tokens,
+                );
+                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                i += 2;
+            }
+            '<' | '>' => {
+                // Shell redirection: discard preceding unquoted fd digits (e.g. `2>` in `2>&1`).
+                if !tok_had_quotes
+                    && !current_tok.is_empty()
+                    && current_tok.chars().all(|ch| ch.is_ascii_digit())
+                {
+                    current_tok.clear();
+                    in_token = false;
+                } else {
+                    flush_tok(
+                        &mut current_tok,
+                        &mut in_token,
+                        &mut tok_had_quotes,
+                        &mut skip_next_redirect_target,
+                        &mut current_tokens,
+                    );
+                }
+                if c == '<' && i + 2 < chars.len() && chars[i + 1] == '<' && (chars[i + 2] == '<' || chars[i + 2] == '-') {
+                    i += 3;
+                } else if i + 1 < chars.len()
+                    && matches!(
+                        (c, chars[i + 1]),
+                        ('>', '>') | ('>', '|') | ('>', '&') | ('<', '<') | ('<', '>') | ('<', '&')
+                    )
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                skip_next_redirect_target = true;
+            }
             '(' | ')' | '{' | '}' => {
-                flush_tok(&mut current_tok, &mut in_token, &mut current_tokens);
-                flush_seg(&mut current_tokens, &mut segments);
+                flush_tok(
+                    &mut current_tok,
+                    &mut in_token,
+                    &mut tok_had_quotes,
+                    &mut skip_next_redirect_target,
+                    &mut current_tokens,
+                );
+                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
                 i += 1;
             }
             '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
@@ -486,8 +675,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
         }
     }
 
-    flush_tok(&mut current_tok, &mut in_token, &mut current_tokens);
-    flush_seg(&mut current_tokens, &mut segments);
+    flush_tok(
+        &mut current_tok,
+        &mut in_token,
+        &mut tok_had_quotes,
+        &mut skip_next_redirect_target,
+        &mut current_tokens,
+    );
+    flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
     segments
 }
 
@@ -642,6 +837,9 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
         }
         let cmd = basename(&tokens[idx]);
         match cmd {
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "coproc" => {
+                idx += 1;
+            }
             "sudo" => {
                 idx += 1;
                 while idx < tokens.len() {
@@ -650,13 +848,47 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-u" | "-g" | "-h" | "-p" | "-C" | "-r" | "-t" | "-T" | "-U")
-                    {
+                    if matches!(
+                        arg,
+                        "-u" | "-g"
+                            | "-h"
+                            | "-p"
+                            | "-C"
+                            | "-D"
+                            | "-r"
+                            | "-t"
+                            | "-T"
+                            | "-U"
+                            | "--user"
+                            | "--group"
+                            | "--host"
+                            | "--prompt"
+                            | "--close-from"
+                            | "--chdir"
+                            | "--role"
+                            | "--type"
+                            | "--command-timeout"
+                            | "--other-user"
+                    ) {
                         idx += 2;
-                    } else if arg.starts_with("--user=")
-                        || arg.starts_with("--group=")
-                        || arg.starts_with('-')
-                    {
+                    } else if arg.starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "doas" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-u" | "-C") {
+                        idx += 2;
+                    } else if arg.starts_with('-') {
                         idx += 1;
                     } else {
                         break;
@@ -677,6 +909,7 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         || arg == "--split-string"
                         || arg.starts_with("--split-string=")
                         || (arg.starts_with("-S") && arg.len() > 2)
+                        || short_opt_has_flag(arg, 'S', &['u', 'C'])
                     {
                         has_split_string = true;
                         break;
@@ -731,7 +964,7 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                     }
                 }
             }
-            "command" => {
+            "ionice" => {
                 idx += 1;
                 while idx < tokens.len() {
                     let arg = tokens[idx].as_str();
@@ -739,11 +972,108 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-p" | "-v" | "-V") {
+                    if matches!(
+                        arg,
+                        "-c" | "-n" | "-p" | "-P" | "-u" | "--class" | "--classdata"
+                    ) {
+                        idx += 2;
+                    } else if arg.starts_with('-') {
                         idx += 1;
                     } else {
                         break;
                     }
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
+                        idx += 2;
+                    } else if arg.starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "setsid" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "xargs" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        arg,
+                        "-a" | "-d"
+                            | "-E"
+                            | "-I"
+                            | "-L"
+                            | "-l"
+                            | "-n"
+                            | "-P"
+                            | "-s"
+                            | "--arg-file"
+                            | "--delimiter"
+                            | "--eof"
+                            | "--replace"
+                            | "--max-lines"
+                            | "--max-args"
+                            | "--max-procs"
+                            | "--max-chars"
+                    ) {
+                        idx += 2;
+                    } else if arg.starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" => {
+                idx += 1;
+                let mut inspect_only = false;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-v" | "-V")
+                        || short_opt_contains(arg, 'v')
+                        || short_opt_contains(arg, 'V')
+                    {
+                        inspect_only = true;
+                        idx += 1;
+                    } else if arg == "-p" {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if inspect_only {
+                    return &[];
                 }
             }
             "exec" => {
@@ -828,11 +1158,15 @@ fn is_safe_tmp_target(target: &str) -> bool {
     if target.contains('$') || target.contains('`') {
         return false;
     }
-    let rest = target.trim_start_matches("/tmp/").trim_matches('/');
-    if rest.is_empty() || rest == "*" {
+    let after_tmp = target.trim_start_matches("/tmp/");
+    let components: Vec<&str> = after_tmp.split('/').filter(|c| !c.is_empty()).collect();
+    if components.is_empty() || components.contains(&"..") {
         return false;
     }
-    !target.split('/').any(|comp| comp == "..")
+    if components.iter().all(|c| *c == "." || *c == "*") {
+        return false;
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1004,6 +1338,7 @@ fn git_subcmd_value_opts(subcmd: &str) -> (&'static [&'static str], &'static [ch
             &['s', 'X', 'x'],
         ),
         "reset" => (&["--pathspec-from-file"], &[]),
+        "clean" => (&["--exclude"], &['e']),
         "filter-repo" | "filter-branch" => (
             &[
                 "--path",
@@ -1084,10 +1419,12 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                             is_delete = true;
                         }
                     }
-                    if is_force || (is_delete && !is_dry_run) {
-                        actions.push(MatchedAction::ForcePush);
-                    } else if !is_dry_run {
-                        actions.push(MatchedAction::GitPublicPushCheck { repo_override });
+                    if !is_dry_run {
+                        if is_force || is_delete {
+                            actions.push(MatchedAction::ForcePush);
+                        } else {
+                            actions.push(MatchedAction::GitPublicPushCheck { repo_override });
+                        }
                     }
                 }
                 "reset" => {
@@ -1196,6 +1533,38 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                     });
                     if amend {
                         actions.push(MatchedAction::HistoryRewrite);
+                    }
+                }
+                "clean" => {
+                    let mut is_force = false;
+                    let mut is_dry_run = false;
+                    let mut double_dash = false;
+                    let mut skip_next = false;
+                    for a in sub_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if !double_dash && a == "--" {
+                            double_dash = true;
+                            continue;
+                        }
+                        if !double_dash && a.starts_with('-') {
+                            if a == "--force" || short_opt_has_flag(a, 'f', short_val_opts) {
+                                is_force = true;
+                            }
+                            if a == "--dry-run" || short_opt_has_flag(a, 'n', short_val_opts) {
+                                is_dry_run = true;
+                            }
+                            if long_val_opts.contains(&a.as_str())
+                                || short_opt_consumes_next_arg(a, short_val_opts)
+                            {
+                                skip_next = true;
+                            }
+                        }
+                    }
+                    if is_force && !is_dry_run {
+                        actions.push(MatchedAction::DestructiveDelete);
                     }
                 }
                 _ => {}
@@ -1388,49 +1757,48 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                 return actions;
             }
             let mut pos: Vec<&str> = Vec::new();
-            let mut skip_next = false;
+            let mut has_public_flag = false;
+            let mut has_public_vis = false;
             let mut double_dash = false;
-            for a in rest {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
+            let mut idx = 0;
+            while idx < rest.len() {
+                let a = rest[idx].as_str();
                 if !double_dash && a == "--" {
                     double_dash = true;
+                    idx += 1;
                     continue;
                 }
                 if !double_dash && a.starts_with('-') {
-                    if gh_long_val_opts.contains(&a.as_str())
+                    if a == "--public" {
+                        has_public_flag = true;
+                    } else if a == "--visibility=public" {
+                        has_public_vis = true;
+                    } else if a == "--visibility" {
+                        if rest.get(idx + 1).map(String::as_str) == Some("public") {
+                            has_public_vis = true;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                    if gh_long_val_opts.contains(&a)
                         || short_opt_consumes_next_arg(a, gh_short_val_opts)
                     {
-                        skip_next = true;
+                        idx += 2;
+                    } else {
+                        idx += 1;
                     }
                     continue;
                 }
-                pos.push(a.as_str());
+                pos.push(a);
+                idx += 1;
             }
             if pos.first() == Some(&"repo") {
-                if pos.get(1) == Some(&"create") && rest.iter().any(|a| a == "--public") {
+                if pos.get(1) == Some(&"create") && has_public_flag {
                     actions.push(MatchedAction::ExternalPublish);
-                } else if pos.get(1) == Some(&"edit") {
-                    let mut public_vis = false;
-                    let mut idx = 0;
-                    while idx < rest.len() {
-                        if rest[idx] == "--visibility=public" {
-                            public_vis = true;
-                            break;
-                        }
-                        if rest[idx] == "--visibility"
-                            && rest.get(idx + 1).map(String::as_str) == Some("public")
-                        {
-                            public_vis = true;
-                            break;
-                        }
-                        idx += 1;
-                    }
-                    if public_vis {
-                        actions.push(MatchedAction::ExternalPublish);
-                    }
+                } else if pos.get(1) == Some(&"edit") && has_public_vis {
+                    actions.push(MatchedAction::ExternalPublish);
+                } else if pos.get(1) == Some(&"delete") {
+                    actions.push(MatchedAction::DestructiveDelete);
                 }
             } else if pos.first() == Some(&"gist") && pos.get(1) == Some(&"create") {
                 actions.push(MatchedAction::ExternalPublish);
@@ -1447,7 +1815,17 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                     skip_next = false;
                     continue;
                 }
-                if a == "--oauth_token" {
+                if matches!(
+                    a.as_str(),
+                    "--oauth_token"
+                        | "--oauth-token"
+                        | "--token"
+                        | "--config"
+                        | "--profile"
+                        | "--account"
+                        | "--format"
+                        | "--output"
+                ) {
                     skip_next = true;
                     continue;
                 }
@@ -1461,7 +1839,7 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
             }
             match (pos.first().copied(), pos.get(1).copied()) {
                 (Some("drive"), Some("share_file" | "request_access"))
-                | (Some("gmail"), Some("send_message" | "reply" | "forward"))
+                | (Some("gmail"), Some("send_message" | "reply" | "forward" | "schedule_send"))
                 | (Some("chat"), Some("send_message" | "create_message" | "post_message" | "reply")) => {
                     actions.push(MatchedAction::ExternalPublish);
                 }
@@ -1474,11 +1852,19 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                             | "mark_message_spam"
                             | "mark_thread_spam"
                             | "apply_sensitive_message_label"
-                            | "apply_sensitive_thread_label",
+                            | "apply_sensitive_thread_label"
+                            | "batch_apply_sensitive_message_labels"
+                            | "batch_apply_sensitive_thread_labels"
+                            | "async_batch_query_trash_messages"
+                            | "delete_draft"
+                            | "delete_filter"
+                            | "delete_label",
                     ),
                 )
                 | (Some("tasks"), Some("delete_task"))
-                | (Some("calendar"), Some("delete_event")) => {
+                | (Some("calendar"), Some("delete_event"))
+                | (Some("keep"), Some("delete_note"))
+                | (Some("contacts"), Some("delete_contacts")) => {
                     actions.push(MatchedAction::DestructiveDelete);
                 }
                 _ => {}
@@ -1489,11 +1875,22 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
     actions
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
 fn find_in_path(bin_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
+        // SAFETY: reject relative/empty PATH entries to prevent cwd hijacking.
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(bin_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -1511,7 +1908,7 @@ fn resolve_lean_bin() -> Option<PathBuf> {
         && !p.is_empty()
     {
         let pb = PathBuf::from(p);
-        if pb.is_file() {
+        if is_executable_file(&pb) {
             return Some(pb);
         }
     }
@@ -1519,33 +1916,37 @@ fn resolve_lean_bin() -> Option<PathBuf> {
         let ws = home.join(
             "document/deepseek-harness/default-workspace/policy-guard/.lake/build/bin/policy-guard-lean",
         );
-        if ws.is_file() {
+        if is_executable_file(&ws) {
             return Some(ws);
         }
     }
     find_in_path("policy-guard-lean")
 }
 
-fn resolve_betterleaks_bin() -> Option<PathBuf> {
-    if let Some(p) = find_in_path("betterleaks") {
-        return Some(p);
+fn resolve_betterleaks_in_home(home: &Path) -> Option<PathBuf> {
+    let local = home.join(".local/bin/betterleaks");
+    if is_executable_file(&local) {
+        return Some(local);
     }
-    if let Some(home) = home_dir() {
-        let local = home.join(".local/bin/betterleaks");
-        if local.is_file() {
-            return Some(local);
-        }
-        let go_root = home.join(".local/share/mise/installs/go");
-        if let Ok(entries) = fs::read_dir(&go_root) {
-            for entry in entries.flatten() {
-                let candidate = entry.path().join("bin/betterleaks");
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+    let go_root = home.join(".local/share/mise/installs/go");
+    if let Ok(entries) = fs::read_dir(&go_root) {
+        let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        versions.sort();
+        for dir in versions.into_iter().rev() {
+            let candidate = dir.join("bin/betterleaks");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
             }
         }
     }
     None
+}
+
+fn resolve_betterleaks_bin() -> Option<PathBuf> {
+    if let Some(p) = find_in_path("betterleaks") {
+        return Some(p);
+    }
+    home_dir().and_then(|home| resolve_betterleaks_in_home(&home))
 }
 
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, String> {
@@ -1650,6 +2051,14 @@ fn eval_lean_decision(action: &str, flags: &[&str], context_msg: &str) -> HookDe
             ));
         }
     };
+    let code = out.status.code().unwrap_or(2);
+    if code != 0 && code != 1 {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return HookDecision::force_ask(format!(
+            "{context_msg} (policy-guard-lean exited {code}: {}; fail-closed)",
+            stderr.trim()
+        ));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_lean_decision_json(&stdout, context_msg)
 }
@@ -1831,12 +2240,12 @@ fn is_public_repo(repo: &Path) -> bool {
     if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["config", "--get", "remote.origin.url"])
+        .args(["config", "--get-regexp", r"^remote\..*\.url$"])
         .output()
         && out.status.success()
     {
-        let url = String::from_utf8_lossy(&out.stdout);
-        return url.contains("github.com/") || url.contains("github.com:");
+        let urls = String::from_utf8_lossy(&out.stdout);
+        return urls.contains("github.com/") || urls.contains("github.com:");
     }
     false
 }
@@ -2285,10 +2694,19 @@ fn extract_env_split_string(tokens: &[String]) -> Option<String> {
         if let Some(val) = arg.strip_prefix("--split-string=") {
             return Some(val.to_string());
         }
-        if let Some(val) = arg.strip_prefix("-S")
-            && !val.is_empty()
-        {
-            return Some(val.to_string());
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let rest_chars = &arg[1..];
+            if let Some(pos) = rest_chars.find('S') {
+                let before = &rest_chars[..pos];
+                if !before.chars().any(|c| matches!(c, 'u' | 'C')) {
+                    let after = &rest_chars[pos + 1..];
+                    return if after.is_empty() {
+                        tokens.get(idx + 1).cloned()
+                    } else {
+                        Some(after.to_string())
+                    };
+                }
+            }
         }
         if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
             idx += 2;
@@ -2330,13 +2748,32 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
         }
         let cmd_base = basename(&stripped[0]);
 
-        if cmd_base == "cd" && stripped.len() >= 2 && !stripped[1].starts_with('-') {
-            let target = Path::new(&stripped[1]);
-            current_cwd = if target.is_absolute() {
-                target.to_path_buf()
-            } else {
-                current_cwd.join(target)
-            };
+        if cmd_base == "cd" {
+            let mut cd_idx = 1;
+            while cd_idx < stripped.len() {
+                let a = stripped[cd_idx].as_str();
+                if a == "--" {
+                    cd_idx += 1;
+                    break;
+                }
+                if matches!(a, "-L" | "-P" | "-e" | "-@") {
+                    cd_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(dest) = stripped.get(cd_idx) {
+                if dest != "-" {
+                    let target = Path::new(dest);
+                    current_cwd = if target.is_absolute() {
+                        target.to_path_buf()
+                    } else {
+                        current_cwd.join(target)
+                    };
+                }
+            } else if let Some(home) = home_dir() {
+                current_cwd = home;
+            }
             continue;
         }
 
@@ -2372,7 +2809,10 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
             continue;
         }
 
-        if matches!(cmd_base, "sh" | "bash" | "dash" | "zsh") {
+        if matches!(
+            cmd_base,
+            "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh" | "mksh" | "fish"
+        ) {
             let mut idx = 1;
             while idx < stripped.len() {
                 let a = stripped[idx].as_str();
@@ -2380,7 +2820,12 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                     break;
                 }
                 if a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c')) {
-                    if let Some(inner) = stripped.get(idx + 1) {
+                    let next_idx = if stripped.get(idx + 1).map(String::as_str) == Some("--") {
+                        idx + 2
+                    } else {
+                        idx + 1
+                    };
+                    if let Some(inner) = stripped.get(next_idx) {
                         let sub_dec = evaluate_nested(inner, &current_cwd, depth);
                         if sub_dec.kind > best.kind {
                             best = sub_dec;
@@ -2434,17 +2879,21 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                         } else {
                             &[]
                         };
-                    eval_lean_decision(
-                        "destructiveDelete",
-                        flags,
-                        "[policy-guard/Lean4] 【確認要】/tmp 外での破壊的削除（destructiveDelete）: 削除対象が復元不能になる可能性があります。対象パスを確認してから許可してください",
-                    )
+                    let ctx = if cmd_base == "rm" {
+                        "[policy-guard/Lean4] 【確認要】/tmp 外での破壊的削除（destructiveDelete）: 削除対象が復元不能になる可能性があります。対象パスを確認してから許可してください"
+                    } else {
+                        "[policy-guard/Lean4] 【確認要】破壊的削除・上書き操作（destructiveDelete）: 対象データが復元不能になる可能性があります。対象リソースを確認してから許可してください"
+                    };
+                    eval_lean_decision("destructiveDelete", flags, ctx)
                 }
-                MatchedAction::ExternalPublish => eval_lean_decision(
-                    "externalPublish",
-                    &[],
-                    "[policy-guard/Lean4] 【確認要】外部公開・配布操作（externalPublish）: パッケージやリポジトリが外部へ公開されます。機密情報や公開範囲を確認してから許可してください",
-                ),
+                MatchedAction::ExternalPublish => {
+                    let ctx = if cmd_base == "gwscli" {
+                        "[policy-guard/Lean4] 【確認要】外部送信・共有操作（externalPublish）: メール・メッセージ送信または共有設定変更が行われます。宛先・内容・公開範囲を確認してから許可してください"
+                    } else {
+                        "[policy-guard/Lean4] 【確認要】外部公開・配布操作（externalPublish）: パッケージやリポジトリが外部へ公開されます。機密情報や公開範囲を確認してから許可してください"
+                    };
+                    eval_lean_decision("externalPublish", &[], ctx)
+                }
                 MatchedAction::GitCommit {
                     repo_override,
                     include_worktree,
@@ -3578,6 +4027,167 @@ mod tests {
             .expect("earlier unpushed commit leak must be caught");
         assert!(matches!(dec.kind, DecisionKind::Deny | DecisionKind::ForceAsk));
 
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn redirections_and_ansi_c_quoting_cannot_bypass_or_false_positive() {
+        // Redirections must not break command parsing or allow bypasses
+        assert_eq!(
+            classify_cmd_line("git 2>&1 push --force origin main"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("git 2>/dev/null push --force origin main"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line(">/dev/null rm -rf ./important"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("rm 2>&1 -rf ./important"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("cat <(git push --force origin main)"),
+            vec![MatchedAction::ForcePush]
+        );
+
+        // Redirections on safe /tmp rm must not trigger false positives
+        assert!(classify_cmd_line("rm -rf /tmp/scratch-test 2>/dev/null").is_empty());
+        assert!(classify_cmd_line("rm -rf /tmp/scratch-test 2>&1").is_empty());
+        assert!(classify_cmd_line("rm -rf /tmp/scratch-test &>/dev/null").is_empty());
+
+        // ANSI-C ($'...') and locale ($"...") quoting must not bypass classification
+        assert_eq!(
+            classify_cmd_line("$'git' push $'--force' origin main"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line(r"$'rm' $'-rf' ./important"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line(r#"$"git" reset $"--hard" HEAD~1"#),
+            vec![MatchedAction::HistoryRewrite]
+        );
+    }
+
+    #[test]
+    fn shell_keywords_wrappers_and_command_v_handled_accurately() {
+        // Control-flow keywords must not mask dangerous commands
+        assert_eq!(
+            classify_cmd_line("if true; then git push --force origin main; fi"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("for x in a; do rm -rf ./important; done"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+
+        // Additional wrappers & sudo long value options
+        assert_eq!(
+            classify_cmd_line("sudo --user root rm -rf ./important"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("echo ./important | xargs rm -rf"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("ionice -c 3 stdbuf -oL git reset --hard HEAD~1"),
+            vec![MatchedAction::HistoryRewrite]
+        );
+
+        // `command -v` / `-V` is inspection-only and must not false-positive
+        assert!(classify_cmd_line("command -v rm -rf ./important").is_empty());
+        assert!(classify_cmd_line("command -V git push --force").is_empty());
+        assert_eq!(
+            classify_cmd_line("command -p rm -rf ./important"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+
+        // env -iS and bash -c -- must not bypass nested evaluation
+        let dir = env::temp_dir();
+        assert_eq!(
+            evaluate_cmdline("env -iS 'git push --force origin main'", &dir, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        assert_eq!(
+            evaluate_cmdline("bash -c -- 'rm -rf ./important'", &dir, 0).kind,
+            DecisionKind::ForceAsk
+        );
+    }
+
+    #[test]
+    fn git_clean_dry_run_gh_delete_and_tmp_dot_edge_cases() {
+        // git push --dry-run --force is dry-run only (no approval fatigue)
+        assert!(classify_cmd_line("git push --dry-run --force origin main").is_empty());
+        assert!(classify_cmd_line("git push -n -f origin main").is_empty());
+        // Value of -o must not spoof dry-run
+        assert_eq!(
+            classify_cmd_line("git push -o -n --force origin main"),
+            vec![MatchedAction::ForcePush]
+        );
+
+        // git clean -f / -fd / -fdx is destructive unless --dry-run / -n
+        assert_eq!(
+            classify_cmd_line("git clean -fd"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("git clean -fdx"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(classify_cmd_line("git clean -nd").is_empty());
+        assert!(classify_cmd_line("git clean -f --dry-run").is_empty());
+
+        // /tmp/. and /tmp/./* are not safe tmp targets
+        assert_eq!(
+            classify_cmd_line("rm -rf /tmp/."),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("rm -rf /tmp/./*"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+
+        // gh repo delete is destructive; --description --public does not false-positive
+        assert_eq!(
+            classify_cmd_line("gh repo delete owner/repo --yes"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(classify_cmd_line("gh repo create demo --description --public --private").is_empty());
+
+        // gwscli global value flags and expanded destructive/external actions
+        assert_eq!(
+            classify_cmd_line("gwscli --profile work gmail schedule_send --to user@example.invalid"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_cmd_line("gwscli keep delete_note --noteId n1"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("gwscli contacts delete_contacts --id c1"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+    }
+
+    #[test]
+    fn is_public_repo_detects_non_origin_github_remote() {
+        let repo = make_temp_git_repo("upstream-gh");
+        assert!(!is_public_repo(&repo));
+        assert!(
+            run_git(
+                &repo,
+                &["remote", "add", "upstream", "git@github.com:example/repo.git"]
+            )
+            .status
+            .success()
+        );
+        assert!(is_public_repo(&repo));
         let _ = fs::remove_dir_all(&repo);
     }
 }
