@@ -1,0 +1,48 @@
+# AGENTS.md
+
+Operational guide for contributors and AI agents working on `policy-guard`.
+
+## Architecture & Source of Truth
+
+- `PolicyGuard.lean` is the authoritative formal specification:
+  - 13 `Action` variants: `commitPush`, `forcePush`, `historyRewrite`, `deploy`, `externalPublish`, `destructiveDelete`, `secretExport`, `paidAction`, `mcpAdd`, `mcpReduce`, `readOnly`, `prApproveOrMerge`, `publicPushSanitization`.
+  - 3 `Decision` outcomes: `allow`, `forceAsk` (JSON: `force_ask`), `deny`.
+  - `recoverable : Bool` only satisfies `forcePush`, `historyRewrite`, and `destructiveDelete`. External side effects (`deploy`, `externalPublish`, `secretExport`, `paidAction`, `mcpAdd`) ALWAYS require `humanApproved`.
+  - Hard `deny` triggers when `missingFacts` is non-empty for:
+    - `publicPushSanitization`
+    - `commitPush` with `repoIsPublic = true` and `betterleaksPassed = false`
+    - `deploy` with `betterleaksPassed = false`
+- `CheckAxioms.lean` verifies all 32 theorems depend only on the Lean standard allowlist (`propext`, `Classical.choice`, `Quot.sound`) — zero `sorryAx`, zero custom axioms.
+- `Main.lean` compiles to `.lake/build/bin/policy-guard-lean`:
+  - Exit `0`: `allowed = true` (`"decision":"allow"`)
+  - Exit `1`: `allowed = false` (`"decision":"force_ask"` or `"deny"`)
+  - Exit `2`: invocation or argument error (fail-closed)
+- `policy-guard.rs`: std-only Rust (`edition 2024`, `#![forbid(unsafe_code)]`, `#![deny(warnings)]`) CLI wrapper over `policy-guard-lean` with repository/hygiene inspection. Same exit codes (`0` / `1` / `2`).
+- `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary. Reads hook JSON on stdin, emits `{"decision":"allow"|"force_ask"|"deny",...}` on stdout, and exits `0` per hook protocol (failing closed to `force_ask` on malformed or unreadable stdin).
+
+## Mandatory Verification Before Pushing
+
+Run all applicable checks for the files you modified:
+
+```bash
+# 1. Lean 4 build & axiom gate (required whenever *.lean or lakefile.toml changes)
+lake build --wfail
+lake env lean CheckAxioms.lean
+
+# 2. Rust strict build & unit tests (required whenever *.rs changes)
+tail -n +2 policy-guard.rs > /tmp/policy-guard.rs
+rustc --edition 2024 -D warnings /tmp/policy-guard.rs -o /tmp/policy-guard
+rustc --edition 2024 -D warnings --test /tmp/policy-guard.rs -o /tmp/policy-guard-test && /tmp/policy-guard-test
+rustc --edition 2024 -D warnings agy-policy-hook.rs -o /tmp/agy-policy-hook
+rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test && /tmp/agy-policy-hook-test
+
+# 3. Git hook syntax check (required whenever .githooks/* changes)
+bash -n .githooks/pre-commit .githooks/pre-push
+```
+
+## Formal Verification Maintenance Discipline
+
+- Never weaken Lean theorems, `missingFacts`, or `decide` invariants to make failing wrapper/hook code pass.
+- Whenever a new `Action`, `Facts` field, or `Decision` rule is added to `PolicyGuard.lean`, add corresponding safety theorems AND register them in `CheckAxioms.lean`.
+- Keep `.githooks/` fail-closed: `betterleaks` lookup checks `PATH`, `$HOME/.local/bin`, `$HOME/.local/share/mise/shims`, and `mise which betterleaks`, blocking commits/pushes if absent.
+- Follow the 4-phase separation (`derivation` → `preparation` → `fixing` → `final check`) and cross-harness review (`Author-Harness: <harness>` in PR body; never self-merge).

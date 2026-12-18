@@ -9,17 +9,32 @@ err() { printf '[pre-commit][BLOCK] %s\n' "$*" >&2; }
 warn() { printf '[pre-commit][WARN]  %s\n' "$*" >&2; }
 
 find_betterleaks() {
-  local found
+  local found mise_bin
   found=$(command -v betterleaks 2>/dev/null || true)
   if [[ -z $found && -n ${HOME:-} && -x $HOME/.local/bin/betterleaks ]]; then
     found=$HOME/.local/bin/betterleaks
+  fi
+  if [[ -z $found && -n ${HOME:-} && -x $HOME/.local/share/mise/shims/betterleaks ]]; then
+    found=$HOME/.local/share/mise/shims/betterleaks
+  fi
+  if [[ -z $found ]]; then
+    mise_bin=$(command -v mise 2>/dev/null || true)
+    if [[ -z $mise_bin && -n ${HOME:-} && -x $HOME/.local/bin/mise ]]; then
+      mise_bin=$HOME/.local/bin/mise
+    fi
+    if [[ -n $mise_bin ]]; then
+      found=$("$mise_bin" which betterleaks 2>/dev/null || true)
+      if [[ -n $found && ! -x $found ]]; then
+        found=""
+      fi
+    fi
   fi
   printf '%s' "$found"
 }
 
 betterleaks_bin="$(find_betterleaks)"
 if [[ -z "$betterleaks_bin" ]]; then
-  err "betterleaks が見つかりません（fail-closed）。導入するか PATH を確認してください。"
+  err "betterleaks が見つかりません（fail-closed）。導入するか PATH / mise を確認してください。"
   exit 1
 fi
 
