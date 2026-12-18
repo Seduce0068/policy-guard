@@ -1404,6 +1404,8 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                             }
                             if a == "--dry-run" || short_opt_has_flag(a, 'n', short_val_opts) {
                                 is_dry_run = true;
+                            } else if a == "--no-dry-run" {
+                                is_dry_run = false;
                             }
                             if a == "--delete" || short_opt_has_flag(a, 'd', short_val_opts) {
                                 is_delete = true;
@@ -1555,6 +1557,8 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                             }
                             if a == "--dry-run" || short_opt_has_flag(a, 'n', short_val_opts) {
                                 is_dry_run = true;
+                            } else if a == "--no-dry-run" {
+                                is_dry_run = false;
                             }
                             if long_val_opts.contains(&a.as_str())
                                 || short_opt_consumes_next_arg(a, short_val_opts)
@@ -4125,6 +4129,15 @@ mod tests {
         // git push --dry-run --force is dry-run only (no approval fatigue)
         assert!(classify_cmd_line("git push --dry-run --force origin main").is_empty());
         assert!(classify_cmd_line("git push -n -f origin main").is_empty());
+        // --no-dry-run negates earlier --dry-run / -n in git parse-options (fail-closed)
+        assert_eq!(
+            classify_cmd_line("git push --dry-run --no-dry-run --force origin main"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert_eq!(
+            classify_cmd_line("git push -n --no-dry-run origin main"),
+            vec![MatchedAction::GitPublicPushCheck { repo_override: None }]
+        );
         // Value of -o must not spoof dry-run
         assert_eq!(
             classify_cmd_line("git push -o -n --force origin main"),
@@ -4142,6 +4155,14 @@ mod tests {
         );
         assert!(classify_cmd_line("git clean -nd").is_empty());
         assert!(classify_cmd_line("git clean -f --dry-run").is_empty());
+        assert_eq!(
+            classify_cmd_line("git clean -n -f -d --no-dry-run"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("git clean --dry-run --no-dry-run -fd"),
+            vec![MatchedAction::DestructiveDelete]
+        );
 
         // /tmp/. and /tmp/./* are not safe tmp targets
         assert_eq!(
