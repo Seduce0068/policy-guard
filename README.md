@@ -8,11 +8,12 @@ guard rules, theorem maintenance discipline, and verification checklist.
 
 ## Files
 
-- `PolicyGuard.lean`: `Action` (13 variants), `Decision` (`allow` / `forceAsk` / `deny`),
-  `Facts` (including `recoverable : Bool`), `missingFacts`, `allowed`, `decide`,
-  and 32 formal safety theorems.
-- `CheckAxioms.lean`: runs `#print axioms` on all 32 theorems to verify zero
-  `sorryAx` and zero custom axioms.
+- `PolicyGuard.lean`: `Action` (13 variants), `actionName`/`parseAction`
+  (with compile-time round-trip/soundness proofs), `Decision` (`allow` /
+  `forceAsk` / `deny`), `Facts` (including `recoverable : Bool`),
+  `missingFacts`, `allowed`, `decide`, and 58 formal safety/liveness theorems.
+- `CheckAxioms.lean`: runs `#print axioms` on all 58 theorems (with CI coverage
+  enforcement) to verify zero `sorryAx` and zero custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
   `.lake/build/bin/policy-guard-lean`.
 - `policy-guard.rs`: `rust-script` wrapper (edition 2024,

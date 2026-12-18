@@ -30,6 +30,15 @@ jobs:
       - name: Verify Axioms (forbid sorryAx and custom axioms)
         run: |
           set -euo pipefail
+          # Ensure every theorem in PolicyGuard.lean is audited by CheckAxioms.lean
+          declared="$(grep -E '^theorem [A-Za-z0-9_]+' PolicyGuard.lean | awk '{print $2}' | LC_ALL=C sort -u)"
+          checked="$(grep -E '^#print axioms PolicyGuard\.[A-Za-z0-9_]+$' CheckAxioms.lean | sed 's/^#print axioms PolicyGuard\.//' | LC_ALL=C sort -u)"
+          missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$declared") <(printf '%s\n' "$checked"))"
+          if [ -n "$missing" ]; then
+            echo "::error::Theorems missing from CheckAxioms.lean: $missing"
+            exit 1
+          fi
+
           out="$(lake env lean CheckAxioms.lean 2>&1)"
           echo "$out"
           if echo "$out" | grep -E "sorryAx|error:"; then
@@ -135,8 +144,39 @@ jobs:
           echo "$out" | grep -q '"decision":"force_ask"'
           echo "$out" | grep -q '"expectationsIntact"'
 
-          # 14. Invocation errors return exit code 2 (fail-closed)
-          for bad_args in "" "--action nonexistentAction" "--action readOnly --unknown-flag" "--action readOnly --action deploy"; do
+          # 14. mcpReduce is always allowed (exit 0)
+          out="$("$BIN" --action mcpReduce)"
+          test "$out" = "$ALLOW_JSON"
+
+          # 15. public commitPush with betterleaks only (missing sanitized/author) yields force_ask (exit 1)
+          set +e
+          out="$("$BIN" --action commitPush --public --betterleaks-passed)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"decision":"force_ask"'
+          echo "$out" | grep -q '"sanitizedPassed"'
+          echo "$out" | grep -q '"authorAnonymous"'
+
+          # 16. public commitPush with full hygiene flags is allowed (exit 0)
+          out="$("$BIN" --action commitPush --public --betterleaks-passed --sanitized-passed --author-anonymous)"
+          test "$out" = "$ALLOW_JSON"
+
+          # 17. --help / -h returns exit code 0
+          "$BIN" --help >/dev/null
+          "$BIN" -h >/dev/null
+
+          # 18. Invocation errors (including fail-closed --help injection) return exit code 2
+          for bad_args in \
+            "" \
+            "--action" \
+            "--action nonexistentAction" \
+            "--action --help" \
+            "--action -h" \
+            "--unknown-flag --help" \
+            "--action readOnly --unknown-flag" \
+            "--action readOnly --action deploy" \
+            "--action readOnly --action deploy --help"; do
             set +e
             # shellcheck disable=SC2086
             "$BIN" $bad_args >/dev/null 2>&1
