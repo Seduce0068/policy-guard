@@ -2,22 +2,6 @@ import PolicyGuard
 
 open PolicyGuard
 
-private def parseAction : String → Option Action
-  | "commitPush" => some .commitPush
-  | "forcePush" => some .forcePush
-  | "historyRewrite" => some .historyRewrite
-  | "deploy" => some .deploy
-  | "externalPublish" => some .externalPublish
-  | "destructiveDelete" => some .destructiveDelete
-  | "secretExport" => some .secretExport
-  | "paidAction" => some .paidAction
-  | "mcpAdd" => some .mcpAdd
-  | "mcpReduce" => some .mcpReduce
-  | "readOnly" => some .readOnly
-  | "prApproveOrMerge" => some .prApproveOrMerge
-  | "publicPushSanitization" => some .publicPushSanitization
-  | _ => none
-
 private def escapeJsonString (s : String) : String :=
   s.foldl
     (fun acc c =>
@@ -63,11 +47,15 @@ private def usage : String :=
     , "  --recoverable"
     ]
 
-private partial def parseArgs (args : List String) (act : Option Action) (facts : Facts) :
-    Except String (Option Action × Facts) :=
+private inductive ParseResult where
+  | help
+  | eval (action : Option Action) (facts : Facts)
+
+private def parseArgs (args : List String) (act : Option Action) (facts : Facts) :
+    Except String ParseResult :=
   match args with
-  | [] => .ok (act, facts)
-  | "-h" :: _ | "--help" :: _ => .ok (none, facts)
+  | [] => .ok (.eval act facts)
+  | "-h" :: _ | "--help" :: _ => .ok .help
   | "--action" :: val :: rest =>
     if act.isSome then
       .error "duplicate --action flag"
@@ -89,19 +77,19 @@ private partial def parseArgs (args : List String) (act : Option Action) (facts 
   | flag :: _ => .error s!"unknown flag: {flag}"
 
 def main (args : List String) : IO UInt32 := do
-  if args.contains "-h" || args.contains "--help" then
-    IO.println usage
-    return 0
   match parseArgs args none {} with
   | .error msg =>
     IO.eprintln s!"error: {msg}"
     IO.eprintln usage
     return 2
-  | .ok (none, _) =>
+  | .ok .help =>
+    IO.println usage
+    return 0
+  | .ok (.eval none _) =>
     IO.eprintln "error: --action <name> is required"
     IO.eprintln usage
     return 2
-  | .ok (some a, f) =>
+  | .ok (.eval (some a) f) =>
     let missing := missingFacts a f
     let dec := decide a f
     let ok := allowed a f

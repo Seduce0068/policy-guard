@@ -17,6 +17,39 @@ inductive Action where
   | publicPushSanitization
   deriving Repr, DecidableEq, Inhabited
 
+/-- Canonical CLI name for each governed action. -/
+def actionName : Action → String
+  | .commitPush => "commitPush"
+  | .forcePush => "forcePush"
+  | .historyRewrite => "historyRewrite"
+  | .deploy => "deploy"
+  | .externalPublish => "externalPublish"
+  | .destructiveDelete => "destructiveDelete"
+  | .secretExport => "secretExport"
+  | .paidAction => "paidAction"
+  | .mcpAdd => "mcpAdd"
+  | .mcpReduce => "mcpReduce"
+  | .readOnly => "readOnly"
+  | .prApproveOrMerge => "prApproveOrMerge"
+  | .publicPushSanitization => "publicPushSanitization"
+
+/-- Parses a canonical CLI action name into an `Action` (fail-closed on unknown names). -/
+def parseAction : String → Option Action
+  | "commitPush" => some .commitPush
+  | "forcePush" => some .forcePush
+  | "historyRewrite" => some .historyRewrite
+  | "deploy" => some .deploy
+  | "externalPublish" => some .externalPublish
+  | "destructiveDelete" => some .destructiveDelete
+  | "secretExport" => some .secretExport
+  | "paidAction" => some .paidAction
+  | "mcpAdd" => some .mcpAdd
+  | "mcpReduce" => some .mcpReduce
+  | "readOnly" => some .readOnly
+  | "prApproveOrMerge" => some .prApproveOrMerge
+  | "publicPushSanitization" => some .publicPushSanitization
+  | _ => none
+
 /-- Unified enforcement decision derived from `(Action, Facts)`. -/
 inductive Decision where
   | allow
@@ -289,5 +322,187 @@ theorem publicPushSanitization_unsanitized_denies (f : Facts) :
   intro h
   unfold decide missingFacts
   simp [h]
+
+theorem parseAction_actionName (a : Action) :
+    parseAction (actionName a) = some a := by
+  cases a <;> rfl
+
+theorem parseAction_sound (s : String) (a : Action) :
+    parseAction s = some a → actionName a = s := by
+  intro h
+  unfold parseAction at h
+  split at h <;> cases h <;> rfl
+
+theorem decide_allow_iff_allowed (a : Action) (f : Facts) :
+    decide a f = .allow ↔ allowed a f = true := by
+  rw [decide_allow_iff_no_missing, allowed_iff_no_missing]
+
+theorem decide_deny_implies_not_allowed (a : Action) (f : Facts) :
+    decide a f = .deny → allowed a f = false := by
+  intro h
+  cases hall : allowed a f with
+  | false => rfl
+  | true =>
+    have hdec : decide a f = .allow := (decide_allow_iff_allowed a f).mpr hall
+    rw [hdec] at h
+    cases h
+
+theorem decide_forceAsk_implies_not_allowed (a : Action) (f : Facts) :
+    decide a f = .forceAsk → allowed a f = false := by
+  intro h
+  cases hall : allowed a f with
+  | false => rfl
+  | true =>
+    have hdec : decide a f = .allow := (decide_allow_iff_allowed a f).mpr hall
+    rw [hdec] at h
+    cases h
+
+theorem decide_deny_iff (a : Action) (f : Facts) :
+    decide a f = .deny ↔
+      (a = .commitPush ∧ f.repoIsPublic = true ∧ f.betterleaksPassed = false) ∨
+      (a = .deploy ∧ f.betterleaksPassed = false) ∨
+      (a = .publicPushSanitization ∧ f.sanitizedPassed = false) := by
+  cases a with
+  | commitPush =>
+    unfold decide missingFacts
+    cases f.repoIsPublic <;>
+      cases f.betterleaksPassed <;>
+      cases f.sanitizedPassed <;>
+      cases f.authorAnonymous <;>
+      cases f.testFilesChanged <;>
+      cases f.expectationsIntact <;>
+      simp
+  | deploy =>
+    unfold decide missingFacts
+    cases f.testsPassed <;> cases f.betterleaksPassed <;> cases f.humanApproved <;> simp
+  | publicPushSanitization =>
+    unfold decide missingFacts
+    cases f.sanitizedPassed <;> simp
+  | forcePush | historyRewrite | destructiveDelete =>
+    unfold decide missingFacts
+    cases f.humanApproved <;> cases f.recoverable <;> simp
+  | externalPublish | secretExport | paidAction | mcpAdd =>
+    unfold decide missingFacts
+    cases f.humanApproved <;> simp
+  | mcpReduce | readOnly =>
+    unfold decide missingFacts
+    simp
+  | prApproveOrMerge =>
+    unfold decide missingFacts
+    cases f.differentHarness <;> simp
+
+theorem default_facts_allow_iff (a : Action) :
+    decide a {} = .allow ↔ a = .readOnly ∨ a = .mcpReduce ∨ a = .commitPush := by
+  cases a <;> simp [decide, missingFacts]
+
+theorem readOnly_always_allowed (f : Facts) :
+    allowed .readOnly f = true := rfl
+
+theorem readOnly_always_allows (f : Facts) :
+    decide .readOnly f = .allow := rfl
+
+theorem mcpReduce_always_allowed (f : Facts) :
+    allowed .mcpReduce f = true := rfl
+
+theorem mcpReduce_always_allows (f : Facts) :
+    decide .mcpReduce f = .allow := rfl
+
+theorem public_commitPush_unsanitized_not_allowed (f : Facts) :
+    f.repoIsPublic = true → f.sanitizedPassed = false → decide .commitPush f ≠ .allow := by
+  intro hpub hsan hdec
+  have hall : allowed .commitPush f = true := (decide_allow_iff_allowed .commitPush f).mp hdec
+  have hhyg := public_commitPush_requires_hygiene f hpub hall
+  rw [hsan] at hhyg
+  exact Bool.false_ne_true hhyg.2.1
+
+theorem public_commitPush_non_anonymous_not_allowed (f : Facts) :
+    f.repoIsPublic = true → f.authorAnonymous = false → decide .commitPush f ≠ .allow := by
+  intro hpub hanon hdec
+  have hall : allowed .commitPush f = true := (decide_allow_iff_allowed .commitPush f).mp hdec
+  have hhyg := public_commitPush_requires_hygiene f hpub hall
+  rw [hanon] at hhyg
+  exact Bool.false_ne_true hhyg.2.2
+
+theorem test_change_without_expectations_intact_not_allowed (f : Facts) :
+    f.testFilesChanged = true → f.expectationsIntact = false → decide .commitPush f ≠ .allow := by
+  intro htest hintact hdec
+  have hall : allowed .commitPush f = true := (decide_allow_iff_allowed .commitPush f).mp hdec
+  have hreq := test_change_requires_expectations_intact f htest hall
+  rw [hintact] at hreq
+  exact Bool.false_ne_true hreq
+
+theorem humanApproved_forcePush_allows (f : Facts) :
+    f.humanApproved = true → decide .forcePush f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem humanApproved_destructiveDelete_allows (f : Facts) :
+    f.humanApproved = true → decide .destructiveDelete f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem humanApproved_historyRewrite_allows (f : Facts) :
+    f.humanApproved = true → decide .historyRewrite f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem humanApproved_externalPublish_allows (f : Facts) :
+    f.humanApproved = true → decide .externalPublish f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem humanApproved_secretExport_allows (f : Facts) :
+    f.humanApproved = true → decide .secretExport f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem humanApproved_paidAction_allows (f : Facts) :
+    f.humanApproved = true → decide .paidAction f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem humanApproved_mcpAdd_allows (f : Facts) :
+    f.humanApproved = true → decide .mcpAdd f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem deploy_with_all_facts_allows (f : Facts) :
+    f.testsPassed = true → f.betterleaksPassed = true → f.humanApproved = true →
+      decide .deploy f = .allow := by
+  intro ht hbl hh
+  unfold decide missingFacts
+  simp [ht, hbl, hh]
+
+theorem prApproveOrMerge_with_different_harness_allows (f : Facts) :
+    f.differentHarness = true → decide .prApproveOrMerge f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem publicPushSanitization_sanitized_allows (f : Facts) :
+    f.sanitizedPassed = true → decide .publicPushSanitization f = .allow := by
+  intro h
+  unfold decide missingFacts
+  simp [h]
+
+theorem private_commitPush_no_test_change_allows (f : Facts) :
+    f.repoIsPublic = false → f.testFilesChanged = false → decide .commitPush f = .allow := by
+  intro hpub htest
+  unfold decide missingFacts
+  simp [hpub, htest]
+
+theorem public_commitPush_with_hygiene_and_intact_allows (f : Facts) :
+    f.betterleaksPassed = true → f.sanitizedPassed = true → f.authorAnonymous = true →
+      f.expectationsIntact = true → decide .commitPush f = .allow := by
+  intro hbl hsan hanon hintact
+  unfold decide missingFacts
+  cases f.repoIsPublic <;> cases f.testFilesChanged <;> simp [hbl, hsan, hanon, hintact]
 
 end PolicyGuard
