@@ -17,8 +17,12 @@
 
 use std::env;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+
+const MAX_UNTRACKED_FILE_BYTES: u64 = 1_048_576;
+const MAX_TOTAL_UNTRACKED_BYTES: u64 = 16 * 1_048_576;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
@@ -110,12 +114,18 @@ where
                 cfg.action = Some(val);
             }
             "--repo" => {
+                if cfg.repo.is_some() {
+                    return Err("duplicate --repo flag".to_string());
+                }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --repo".to_string())?;
                 cfg.repo = Some(PathBuf::from(val));
             }
             "--lean-bin" => {
+                if cfg.lean_bin.is_some() {
+                    return Err("duplicate --lean-bin flag".to_string());
+                }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --lean-bin".to_string())?;
@@ -132,12 +142,18 @@ where
             "--different-harness" => cfg.different_harness = true,
             "--recoverable" => cfg.recoverable = true,
             "--executor-harness" => {
+                if cfg.executor_harness.is_some() {
+                    return Err("duplicate --executor-harness flag".to_string());
+                }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --executor-harness".to_string())?;
                 cfg.executor_harness = Some(val);
             }
             "--pr-author-harness" => {
+                if cfg.pr_author_harness.is_some() {
+                    return Err("duplicate --pr-author-harness flag".to_string());
+                }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --pr-author-harness".to_string())?;
@@ -243,7 +259,8 @@ fn resolve_betterleaks_bin() -> Option<PathBuf> {
 fn resolve_betterleaks_config(repo: &Path) -> Option<PathBuf> {
     for name in [".betterleaks.toml", ".gitleaks.toml"] {
         let candidate = repo.join(name);
-        if candidate.is_file() {
+        // Use symlink_metadata so a repo cannot redirect config outside the worktree.
+        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
             return Some(candidate);
         }
     }
@@ -512,8 +529,7 @@ fn canonical_harness_name(name: &str) -> String {
     let normalized = name
         .trim()
         .to_ascii_lowercase()
-        .replace('_', "-")
-        .replace(' ', "-");
+        .replace(['_', ' '], "-");
     match normalized.as_str() {
         "antigravity" | "antigravity-cli" => "agy".to_string(),
         "deepseek-harness" => "dsh".to_string(),
@@ -532,16 +548,11 @@ fn harness_differs(executor: Option<&str>, author: Option<&str>) -> bool {
     !executor.is_empty() && !author.is_empty() && executor != author
 }
 
-/// When both harness names are supplied their comparison is authoritative;
-/// the explicit `--different-harness` assertion only applies otherwise.
+/// Whenever either harness flag is supplied, the structured comparison is
+/// authoritative and fails closed if the other side is missing or blank;
+/// `--different-harness` only applies when neither harness name was provided.
 fn resolve_different_harness(cfg: &CliConfig) -> bool {
-    let both_present = matches!(
-        (cfg.executor_harness.as_deref(), cfg.pr_author_harness.as_deref()),
-        (Some(executor), Some(author))
-            if !canonical_harness_name(executor).is_empty()
-                && !canonical_harness_name(author).is_empty()
-    );
-    if both_present {
+    if cfg.executor_harness.is_some() || cfg.pr_author_harness.is_some() {
         harness_differs(
             cfg.executor_harness.as_deref(),
             cfg.pr_author_harness.as_deref(),
@@ -573,6 +584,52 @@ fn extract_added_diff_lines(diff_text: &str) -> String {
         }
     }
     out
+}
+
+/// Verify that no component of `rel` under `repo` is a symlink or parent traversal,
+/// then read at most `max_bytes` from the regular file without unbounded allocation.
+fn read_regular_untracked_file(repo: &Path, rel: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::path::Component;
+
+    let mut cursor = repo.to_path_buf();
+    let mut saw_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                saw_normal = true;
+                cursor.push(part);
+                let meta = fs::symlink_metadata(&cursor).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if !saw_normal {
+        return None;
+    }
+
+    let leaf_meta = fs::symlink_metadata(&cursor).ok()?;
+    if !leaf_meta.is_file() || leaf_meta.len() > max_bytes {
+        return None;
+    }
+
+    let file = File::open(&cursor).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() || opened_meta.len() > max_bytes {
+        return None;
+    }
+
+    let mut buf = Vec::with_capacity(opened_meta.len().min(65_536) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
 }
 
 fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
@@ -674,30 +731,38 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
         }
     }
 
-    if !has_head
-        && let Ok(out) = run_git(repo, &["diff", "--no-color"])
-        && out.status.success()
-    {
-        let added = extract_added_diff_lines(&String::from_utf8_lossy(&out.stdout));
-        if !added.is_empty() {
-            scan_corpus.push('\n');
-            scan_corpus.push_str(&added);
+    if !has_head {
+        match run_git(repo, &["diff", "--no-color"]) {
+            Ok(out) if out.status.success() => {
+                let added = extract_added_diff_lines(&String::from_utf8_lossy(&out.stdout));
+                if !added.is_empty() {
+                    scan_corpus.push('\n');
+                    scan_corpus.push_str(&added);
+                }
+            }
+            Ok(out) => {
+                notes.push(format!(
+                    "git diff failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+                return (false, test_files_changed);
+            }
+            Err(err) => {
+                notes.push(err);
+                return (false, test_files_changed);
+            }
         }
     }
 
     let mut untracked_skipped = false;
+    let mut total_untracked_bytes: u64 = 0;
     for raw in &untracked_raw {
         let rel = Path::new(OsStr::from_bytes(raw));
-        let full = repo.join(rel);
-        let scannable = fs::symlink_metadata(&full)
-            .map(|meta| meta.is_file() && meta.len() <= 1_048_576)
-            .unwrap_or(false);
-        if !scannable {
-            untracked_skipped = true;
-            continue;
-        }
-        match fs::read(&full) {
-            Ok(bytes) if !bytes.contains(&0) => {
+        let remaining_budget = MAX_TOTAL_UNTRACKED_BYTES.saturating_sub(total_untracked_bytes);
+        let file_limit = MAX_UNTRACKED_FILE_BYTES.min(remaining_budget);
+        match read_regular_untracked_file(repo, rel, file_limit) {
+            Some(bytes) if !bytes.contains(&0) => {
+                total_untracked_bytes = total_untracked_bytes.saturating_add(bytes.len() as u64);
                 scan_corpus.push('\n');
                 scan_corpus.push_str(&String::from_utf8_lossy(&bytes));
             }
@@ -770,13 +835,21 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
+fn is_json_delimiter(c: Option<char>) -> bool {
+    matches!(c, None | Some(',' | '}' | ']' | ' ' | '\t' | '\n' | '\r'))
+}
+
 fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     let needle = format!("\"{key}\":");
     let idx = json.find(&needle)? + needle.len();
     let rest = json[idx..].trim_start();
-    if rest.starts_with("true") {
+    if let Some(after) = rest.strip_prefix("true")
+        && is_json_delimiter(after.chars().next())
+    {
         Some(true)
-    } else if rest.starts_with("false") {
+    } else if let Some(after) = rest.strip_prefix("false")
+        && is_json_delimiter(after.chars().next())
+    {
         Some(false)
     } else {
         None
@@ -784,24 +857,100 @@ fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
 }
 
 fn extract_json_string_array(json: &str, key: &str) -> Option<Vec<String>> {
-    let needle = format!("\"{key}\":[");
+    let needle = format!("\"{key}\":");
     let idx = json.find(&needle)? + needle.len();
-    let rest = &json[idx..];
-    let end = rest.find(']')?;
-    let inside = rest[..end].trim();
-    if inside.is_empty() {
-        return Some(Vec::new());
-    }
+    let rest = json[idx..].trim_start();
+    let mut chars = rest.strip_prefix('[')?.chars().peekable();
     let mut items = Vec::new();
-    for part in inside.split(',') {
-        let trimmed = part.trim();
-        let unquoted = trimmed
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(trimmed);
-        items.push(unquoted.to_string());
+    loop {
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        match chars.peek().copied() {
+            Some(']') if items.is_empty() => {
+                chars.next();
+                return Some(items);
+            }
+            Some('"') => {
+                chars.next();
+                let mut item = String::new();
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let esc = chars.next()?;
+                            match esc {
+                                '"' => item.push('"'),
+                                '\\' => item.push('\\'),
+                                'n' => item.push('\n'),
+                                'r' => item.push('\r'),
+                                't' => item.push('\t'),
+                                other => item.push(other),
+                            }
+                        }
+                        other => item.push(other),
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                items.push(item);
+                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    chars.next();
+                }
+                match chars.next() {
+                    Some(',') => continue,
+                    Some(']') => return Some(items),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
     }
-    Some(items)
+}
+
+fn parse_lean_verdict(
+    exit_code: i32,
+    lean_stdout: &str,
+    notes: &mut Vec<String>,
+) -> Result<(bool, String, Vec<String>), String> {
+    let is_allowed = extract_json_bool(lean_stdout, "allowed")
+        .ok_or_else(|| format!("unexpected JSON from policy-guard-lean: {lean_stdout}"))?;
+    let decision = match extract_json_string(lean_stdout, "decision") {
+        Some(d) if matches!(d.as_str(), "allow" | "force_ask" | "deny") => d,
+        Some(_) => {
+            return Err(format!(
+                "unexpected decision from policy-guard-lean: {lean_stdout}"
+            ));
+        }
+        None => {
+            notes.push(
+                "policy-guard-lean omitted decision field; rebuild with `lake build`".to_string(),
+            );
+            if is_allowed {
+                "allow".to_string()
+            } else {
+                "force_ask".to_string()
+            }
+        }
+    };
+    if (decision == "allow") != is_allowed {
+        return Err(format!(
+            "inconsistent decision/allowed from policy-guard-lean: {lean_stdout}"
+        ));
+    }
+    if (exit_code == 0) != is_allowed {
+        return Err(format!(
+            "inconsistent exit code ({exit_code}) and allowed ({is_allowed}) from policy-guard-lean"
+        ));
+    }
+    let missing_facts = extract_json_string_array(lean_stdout, "missing_facts")
+        .ok_or_else(|| format!("unexpected missing_facts from policy-guard-lean: {lean_stdout}"))?;
+    Ok((is_allowed, decision, missing_facts))
 }
 
 fn run() -> Result<i32, String> {
@@ -897,28 +1046,8 @@ fn run() -> Result<i32, String> {
     }
 
     let lean_stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let is_allowed = extract_json_bool(&lean_stdout, "allowed")
-        .ok_or_else(|| format!("unexpected JSON from policy-guard-lean: {lean_stdout}"))?;
-    let decision = match extract_json_string(&lean_stdout, "decision") {
-        Some(d) if matches!(d.as_str(), "allow" | "force_ask" | "deny") => d,
-        Some(_) => {
-            return Err(format!(
-                "unexpected decision from policy-guard-lean: {lean_stdout}"
-            ));
-        }
-        None => {
-            facts.notes.push(
-                "policy-guard-lean omitted decision field; rebuild with `lake build`".to_string(),
-            );
-            if is_allowed {
-                "allow".to_string()
-            } else {
-                "force_ask".to_string()
-            }
-        }
-    };
-    let missing_facts = extract_json_string_array(&lean_stdout, "missing_facts")
-        .ok_or_else(|| format!("unexpected missing_facts from policy-guard-lean: {lean_stdout}"))?;
+    let (is_allowed, decision, missing_facts) =
+        parse_lean_verdict(code, &lean_stdout, &mut facts.notes)?;
 
     let total_latency_ms = start.elapsed().as_secs_f64() * 1000.0;
     let missing_json = missing_facts
@@ -1143,5 +1272,161 @@ mod tests {
             Some("force_ask")
         );
         assert_eq!(extract_json_string(json, "missing"), None);
+    }
+
+    #[test]
+    fn rejects_duplicate_value_flags() {
+        for (flag, v1, v2) in [
+            ("--repo", "/tmp/a", "/tmp/b"),
+            ("--lean-bin", "/bin/a", "/bin/b"),
+            ("--executor-harness", "dsh", "gemini"),
+            ("--pr-author-harness", "gemini", "agy"),
+        ] {
+            let err = parse_args(
+                ["--action", "readOnly", flag, v1, flag, v2].map(String::from),
+            )
+            .unwrap_err();
+            assert!(err.contains("duplicate"), "flag={flag}, err={err}");
+        }
+    }
+
+    #[test]
+    fn partial_or_blank_harness_flags_fail_closed_even_with_different_harness() {
+        let blank_author = CliConfig {
+            different_harness: true,
+            executor_harness: Some("dsh".to_string()),
+            pr_author_harness: Some("   ".to_string()),
+            ..CliConfig::default()
+        };
+        assert!(!resolve_different_harness(&blank_author));
+
+        let missing_author = CliConfig {
+            different_harness: true,
+            executor_harness: Some("dsh".to_string()),
+            pr_author_harness: None,
+            ..CliConfig::default()
+        };
+        assert!(!resolve_different_harness(&missing_author));
+
+        let missing_executor = CliConfig {
+            different_harness: true,
+            executor_harness: None,
+            pr_author_harness: Some("gemini".to_string()),
+            ..CliConfig::default()
+        };
+        assert!(!resolve_different_harness(&missing_executor));
+    }
+
+    #[test]
+    fn resolve_betterleaks_config_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_temp_dir("cfg-symlink");
+        let outside = make_temp_dir("cfg-outside");
+        let target = outside.join("evil.toml");
+        fs::write(&target, "title = \"evil\"\n").unwrap();
+        symlink(&target, dir.join(".betterleaks.toml")).unwrap();
+
+        assert_eq!(resolve_betterleaks_config(&dir), None);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn read_regular_untracked_file_rejects_symlinks_traversal_and_oversized() {
+        use std::os::unix::fs::symlink;
+
+        let repo = make_temp_dir("untracked-repo");
+        let outside = make_temp_dir("untracked-outside");
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, "top-secret").unwrap();
+
+        // Direct leaf symlink is rejected.
+        symlink(&secret, repo.join("leaf-link.txt")).unwrap();
+        assert_eq!(
+            read_regular_untracked_file(&repo, Path::new("leaf-link.txt"), 1024),
+            None
+        );
+
+        // Parent directory symlink is rejected.
+        symlink(&outside, repo.join("dir-link")).unwrap();
+        assert_eq!(
+            read_regular_untracked_file(&repo, Path::new("dir-link/secret.txt"), 1024),
+            None
+        );
+
+        // Parent traversal is rejected.
+        assert_eq!(
+            read_regular_untracked_file(&repo, Path::new("../secret.txt"), 1024),
+            None
+        );
+
+        // Oversized regular file is rejected.
+        fs::write(repo.join("big.txt"), vec![b'a'; 64]).unwrap();
+        assert_eq!(
+            read_regular_untracked_file(&repo, Path::new("big.txt"), 32),
+            None
+        );
+
+        // Normal regular file within budget succeeds.
+        assert_eq!(
+            read_regular_untracked_file(&repo, Path::new("big.txt"), 64),
+            Some(vec![b'a'; 64])
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn json_parsers_and_verdict_consistency_fail_closed() {
+        assert_eq!(extract_json_bool(r#"{"allowed":trueish}"#, "allowed"), None);
+        assert_eq!(extract_json_bool(r#"{"allowed":falsehood}"#, "allowed"), None);
+        assert_eq!(extract_json_bool(r#"{"allowed": true }"#, "allowed"), Some(true));
+
+        assert_eq!(
+            extract_json_string_array(r#"{"missing_facts": ["a,b", "c\"d"]}"#, "missing_facts"),
+            Some(vec!["a,b".to_string(), "c\"d".to_string()])
+        );
+        assert_eq!(
+            extract_json_string_array(r#"{"missing_facts": []}"#, "missing_facts"),
+            Some(vec![])
+        );
+        assert_eq!(
+            extract_json_string_array(r#"{"missing_facts": [123]}"#, "missing_facts"),
+            None
+        );
+        assert_eq!(
+            extract_json_string_array(r#"{"missing_facts": ["unterminated]}"#, "missing_facts"),
+            None
+        );
+
+        let mut notes = Vec::new();
+        assert!(
+            parse_lean_verdict(
+                0,
+                r#"{"decision":"deny","allowed":true,"missing_facts":[]}"#,
+                &mut notes,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_lean_verdict(
+                1,
+                r#"{"decision":"allow","allowed":true,"missing_facts":[]}"#,
+                &mut notes,
+            )
+            .is_err()
+        );
+        let (allowed, decision, missing) = parse_lean_verdict(
+            1,
+            r#"{"decision":"force_ask","allowed":false,"missing_facts":["humanApproved"]}"#,
+            &mut notes,
+        )
+        .unwrap();
+        assert!(!allowed);
+        assert_eq!(decision, "force_ask");
+        assert_eq!(missing, vec!["humanApproved".to_string()]);
     }
 }
