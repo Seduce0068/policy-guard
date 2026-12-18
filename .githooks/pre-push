@@ -36,14 +36,14 @@ find_betterleaks() {
 
 betterleaks_bin="$(find_betterleaks)"
 [[ -n "$betterleaks_bin" ]] || { err "betterleaks 未導入のため push を拒否します（fail-closed、PATH / mise を確認）。"; exit 1; }
-[[ -r "$LOCAL_PII_FILE" ]] || { err "固有 PII パターンファイル未配置のため push を拒否します（fail-closed）: $LOCAL_PII_FILE"; exit 1; }
+[[ -f "$LOCAL_PII_FILE" && -r "$LOCAL_PII_FILE" ]] || { err "固有 PII パターンファイルが通常ファイルとして読み取れないため push を拒否します（fail-closed）: $LOCAL_PII_FILE"; exit 1; }
 
 check_commits() {
   local rev_spec="$1"
   local ref_label="$2"
 
   local bad_ident
-  bad_ident="$(git log --format='%H %ae %ce' "$rev_spec" | while read -r sha ae ce; do
+  bad_ident="$(git log --format='%H%x09%ae%x09%ce' "$rev_spec" | while IFS=$'\t' read -r sha ae ce; do
     if [[ ! "$ae" =~ $ALLOWED_EMAIL_REGEX ]] || [[ ! "$ce" =~ $ALLOWED_EMAIL_REGEX ]]; then
       printf '%s\n' "$sha"
     fi
@@ -55,10 +55,14 @@ check_commits() {
   fi
 
   local diff_added
-  diff_added="$(git log -p --unified=0 "$rev_spec" | awk '
-    /^commit / { c = $2; next }
-    /^\+\+\+ b\// { f = substr($0, 7); next }
-    /^\+[^+]/ {
+  diff_added="$(git log -p -m --no-ext-diff --no-textconv --unified=0 "$rev_spec" | awk '
+    /^commit / { c = $2; in_hunk = 0; next }
+    /^diff --git / { in_hunk = 0; next }
+    /^\+\+\+ b\// { f = substr($0, 7); in_hunk = 0; next }
+    /^\+\+\+ "b\// { f = substr($0, 8, length($0) - 8); in_hunk = 0; next }
+    /^\+\+\+ \/dev\/null/ { in_hunk = 0; next }
+    /^@@ / { in_hunk = 1; next }
+    in_hunk && /^\+/ {
       line = substr($0, 2)
       if (line !~ /hygiene-allow:/) print c ":" f ":" line
     }
