@@ -564,6 +564,9 @@ fn resolve_different_harness(cfg: &CliConfig) -> bool {
 
 fn run_git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     Command::new("git")
+        // INVARIANT: repository-local config must not start helper processes.
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -708,9 +711,9 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
 
     let mut scan_corpus = String::new();
     let diff_args: &[&str] = if has_head {
-        &["diff", "--no-color", "HEAD"]
+        &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"]
     } else {
-        &["diff", "--no-color", "--cached"]
+        &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"]
     };
     match run_git(repo, diff_args) {
         Ok(out) if out.status.success() => {
@@ -732,7 +735,7 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
     }
 
     if !has_head {
-        match run_git(repo, &["diff", "--no-color"]) {
+        match run_git(repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color"]) {
             Ok(out) if out.status.success() => {
                 let added = extract_added_diff_lines(&String::from_utf8_lossy(&out.stdout));
                 if !added.is_empty() {
@@ -1428,5 +1431,49 @@ mod tests {
         assert!(!allowed);
         assert_eq!(decision, "force_ask");
         assert_eq!(missing, vec!["humanApproved".to_string()]);
+    }
+
+    #[test]
+    fn scan_does_not_run_repo_controlled_diff_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = make_temp_dir("ext-diff");
+        run_git(&repo, &["init", "-q"]).unwrap();
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run_git(&repo, &["add", "a.txt"]).unwrap();
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        )
+        .unwrap();
+
+        let marker = repo.join("marker");
+        let helper = repo.join("helper.sh");
+        fs::write(
+            &helper,
+            format!("#!/bin/sh\ntouch {}\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        run_git(
+            &repo,
+            &["config", "diff.external", helper.to_str().unwrap()],
+        )
+        .unwrap();
+        fs::write(repo.join("a.txt"), "changed\n").unwrap();
+
+        let mut notes = Vec::new();
+        let _ = scan_git_repo(&repo, &mut notes);
+        assert!(!marker.exists(), "repo-controlled diff helper must not run");
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }
