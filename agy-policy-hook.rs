@@ -708,6 +708,21 @@ fn extract_command_substitutions(cmd: &str) -> Vec<String> {
             i += if i + 1 < chars.len() { 2 } else { 1 };
             continue;
         }
+        if !in_double && c == '$' && i + 1 < chars.len() && chars[i + 1] == '\'' {
+            i += 2;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if !in_double && c == '\'' {
             in_single = true;
             i += 1;
@@ -744,6 +759,21 @@ fn extract_command_substitutions(cmd: &str) -> Vec<String> {
                 }
                 if sc == '\\' {
                     i += if i + 1 < chars.len() { 2 } else { 1 };
+                    continue;
+                }
+                if !sub_double && sc == '$' && i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    i += 2;
+                    while i < chars.len() {
+                        if chars[i] == '\\' && i + 1 < chars.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if chars[i] == '\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
                     continue;
                 }
                 if !sub_double && sc == '\'' {
@@ -1407,7 +1437,10 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                             } else if a == "--no-dry-run" {
                                 is_dry_run = false;
                             }
-                            if a == "--delete" || short_opt_has_flag(a, 'd', short_val_opts) {
+                            if a == "--delete"
+                                || a == "--prune"
+                                || short_opt_has_flag(a, 'd', short_val_opts)
+                            {
                                 is_delete = true;
                             }
                             if long_val_opts.contains(&a.as_str())
@@ -1720,7 +1753,8 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                     }
                     if a == "--dry-run" || a == "--dry-run=true" {
                         dry_run = true;
-                        break;
+                    } else if a == "--no-dry-run" || a == "--dry-run=false" {
+                        dry_run = false;
                     }
                     if npm_long_val_opts.contains(&a.as_str())
                         || short_opt_consumes_next_arg(a, npm_short_val_opts)
@@ -2621,6 +2655,10 @@ fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
             }
             if a == "--force"
                 || a == "--mirror"
+                || a == "--all"
+                || a == "--branches"
+                || a == "--tags"
+                || a == "--prune"
                 || short_opt_has_flag(a, 'f', &['o'])
                 || a == "--delete"
                 || short_opt_has_flag(a, 'd', &['o'])
@@ -2685,7 +2723,7 @@ fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
     git_stdout(&repo, &["rev-parse", "--verify", &tracking_ref]).is_some()
 }
 
-fn extract_env_split_string(tokens: &[String]) -> Option<String> {
+fn extract_env_split_string_with_trailing(tokens: &[String]) -> Option<(String, &[String])> {
     let mut idx = 1;
     while idx < tokens.len() {
         let arg = tokens[idx].as_str();
@@ -2693,10 +2731,13 @@ fn extract_env_split_string(tokens: &[String]) -> Option<String> {
             break;
         }
         if arg == "-S" || arg == "--split-string" {
-            return tokens.get(idx + 1).cloned();
+            let val = tokens.get(idx + 1)?.clone();
+            let trailing = tokens.get(idx + 2..).unwrap_or(&[]);
+            return Some((val, trailing));
         }
         if let Some(val) = arg.strip_prefix("--split-string=") {
-            return Some(val.to_string());
+            let trailing = tokens.get(idx + 1..).unwrap_or(&[]);
+            return Some((val.to_string(), trailing));
         }
         if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
             let rest_chars = &arg[1..];
@@ -2705,9 +2746,12 @@ fn extract_env_split_string(tokens: &[String]) -> Option<String> {
                 if !before.chars().any(|c| matches!(c, 'u' | 'C')) {
                     let after = &rest_chars[pos + 1..];
                     return if after.is_empty() {
-                        tokens.get(idx + 1).cloned()
+                        let val = tokens.get(idx + 1)?.clone();
+                        let trailing = tokens.get(idx + 2..).unwrap_or(&[]);
+                        Some((val, trailing))
                     } else {
-                        Some(after.to_string())
+                        let trailing = tokens.get(idx + 1..).unwrap_or(&[]);
+                        Some((after.to_string(), trailing))
                     };
                 }
             }
@@ -2719,6 +2763,25 @@ fn extract_env_split_string(tokens: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+fn extract_env_split_string(tokens: &[String]) -> Option<String> {
+    extract_env_split_string_with_trailing(tokens).map(|(s, _)| s)
+}
+
+fn shell_quote_single(tok: &str) -> String {
+    let mut out = String::with_capacity(tok.len() + 2);
+    out.push('\'');
+    for ch in tok.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn evaluate_nested(inner: &str, cwd: &Path, depth: u8) -> HookDecision {
@@ -2782,9 +2845,19 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
         }
 
         if cmd_base == "env"
-            && let Some(inner) = extract_env_split_string(stripped)
+            && let Some((inner, trailing)) = extract_env_split_string_with_trailing(stripped)
         {
-            let sub_dec = evaluate_nested(&inner, &current_cwd, depth);
+            let combined = if trailing.is_empty() {
+                inner
+            } else {
+                let tail: Vec<String> = trailing.iter().map(|t| shell_quote_single(t)).collect();
+                if inner.trim().is_empty() {
+                    tail.join(" ")
+                } else {
+                    format!("{inner} {}", tail.join(" "))
+                }
+            };
+            let sub_dec = evaluate_nested(&combined, &current_cwd, depth);
             if sub_dec.kind > best.kind {
                 best = sub_dec;
                 if best.kind == DecisionKind::Deny {
@@ -4209,6 +4282,100 @@ mod tests {
             .success()
         );
         assert!(is_public_repo(&repo));
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn blocks_ansi_c_quote_cmd_sub_bypass_and_env_split_trailing_args() {
+        // $'\'' closes the ANSI-C quote, leaving $(...) unquoted and executable by bash.
+        let subs = extract_command_substitutions(r#"echo $'\'' $(rm -rf /important)"#);
+        assert_eq!(subs, vec!["rm -rf /important".to_string()]);
+
+        let dec = evaluate_cmdline(
+            r#"echo $'\'' $(git push --force origin main)"#,
+            Path::new("/tmp"),
+            0,
+        );
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+
+        // Nested $'\'' inside $(...) must not hide an outer/inner substitution.
+        let nested_subs = extract_command_substitutions(r#"echo $(echo $'\'' && rm -rf /important)"#);
+        assert_eq!(nested_subs, vec![r#"echo $'\'' && rm -rf /important"#.to_string()]);
+
+        // GNU `env -S` executes trailing argv after the split string.
+        let env_trailing = evaluate_cmdline(
+            r#"env -S "FOO=1" rm -rf /important"#,
+            Path::new("/tmp"),
+            0,
+        );
+        assert_eq!(env_trailing.kind, DecisionKind::ForceAsk);
+
+        let env_split_cmd = evaluate_cmdline(
+            r#"env -S "git push" --force origin main"#,
+            Path::new("/tmp"),
+            0,
+        );
+        assert_eq!(env_split_cmd.kind, DecisionKind::ForceAsk);
+
+        let env_empty_split = evaluate_cmdline(
+            r#"env -S "" rm -rf /important"#,
+            Path::new("/tmp"),
+            0,
+        );
+        assert_eq!(env_empty_split.kind, DecisionKind::ForceAsk);
+
+        // Benign env -S with trailing safe command remains allowed.
+        let env_safe = evaluate_cmdline(r#"env -S "FOO=1" ls -la"#, Path::new("/tmp"), 0);
+        assert_eq!(env_safe.kind, DecisionKind::Allow);
+    }
+
+    #[test]
+    fn handles_npm_publish_dry_run_negation_and_git_push_prune_and_multi_ref_recoverability() {
+        // npm publish --dry-run negated by --no-dry-run or --dry-run=false must be guarded.
+        assert_eq!(
+            classify_cmd_line("npm publish --dry-run --no-dry-run"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert_eq!(
+            classify_cmd_line("npm publish --dry-run --dry-run=false"),
+            vec![MatchedAction::ExternalPublish]
+        );
+        assert!(classify_cmd_line("npm publish --no-dry-run --dry-run").is_empty());
+        assert!(classify_cmd_line("npm publish --dry-run=false --dry-run=true").is_empty());
+
+        // git push --prune deletes remote refs and must be guarded as ForcePush.
+        assert_eq!(
+            classify_cmd_line("git push --prune origin"),
+            vec![MatchedAction::ForcePush]
+        );
+        assert!(classify_cmd_line("git push --prune --dry-run origin").is_empty());
+
+        // --force-with-lease combined with --all / --branches / --tags / --prune is never recoverable.
+        let repo = make_temp_git_repo("fpush-multiref");
+        assert!(
+            run_git(
+                &repo,
+                &["update-ref", "refs/remotes/origin/feat/test", "HEAD"]
+            )
+            .status
+            .success()
+        );
+        // Baseline: single feature branch with tracking ref IS recoverable.
+        assert!(is_force_push_recoverable(
+            &split_shell_segments("git push --force-with-lease origin feat/test")[0].tokens,
+            &repo
+        ));
+        for unsafe_cmd in [
+            "git push --force-with-lease --all origin",
+            "git push --force-with-lease --branches origin",
+            "git push --force-with-lease --tags origin",
+            "git push --force-with-lease --prune origin",
+        ] {
+            assert!(
+                !is_force_push_recoverable(&split_shell_segments(unsafe_cmd)[0].tokens, &repo),
+                "expected not recoverable: {unsafe_cmd}"
+            );
+        }
         let _ = fs::remove_dir_all(&repo);
     }
 }
