@@ -1,0 +1,37 @@
+import PolicyGuardProperties
+
+#print axioms PolicyGuard.Properties.mergeDecision_comm
+#print axioms PolicyGuard.Properties.mergeDecision_assoc
+#print axioms PolicyGuard.Properties.mergeDecision_idem
+#print axioms PolicyGuard.Properties.mergeDecision_allow_left
+#print axioms PolicyGuard.Properties.mergeDecision_allow_right
+#print axioms PolicyGuard.Properties.mergeDecision_deny_left
+#print axioms PolicyGuard.Properties.mergeDecision_deny_right
+#print axioms PolicyGuard.Properties.mergeDecision_severity_eq_max
+#print axioms PolicyGuard.Properties.mergeDecision_severity_ge_left
+#print axioms PolicyGuard.Properties.mergeDecision_severity_ge_right
+#print axioms PolicyGuard.Properties.mergeDecision_allow_iff
+#print axioms PolicyGuard.Properties.mergeDecision_deny_iff
+#print axioms PolicyGuard.Properties.decideChain_nil
+#print axioms PolicyGuard.Properties.decideChain_singleton
+#print axioms PolicyGuard.Properties.decideChain_cons
+#print axioms PolicyGuard.Properties.decideChain_append
+#print axioms PolicyGuard.Properties.decideChain_monotone_append_right
+#print axioms PolicyGuard.Properties.decideChain_monotone_append_left
+#print axioms PolicyGuard.Properties.decideChain_deny_if_mem_deny
+#print axioms PolicyGuard.Properties.decideChain_allow_iff_all_allow
+#print axioms PolicyGuard.Properties.decideChain_not_allow_if_mem_missing
+#print axioms PolicyGuard.Properties.evidence_monotone_allowed
+#print axioms PolicyGuard.Properties.evidence_antitone_severity
+#print axioms PolicyGuard.Properties.risk_antitone_allowed
+#print axioms PolicyGuard.Properties.risk_monotone_severity
+#print axioms PolicyGuard.Properties.humanApproved_noninterference_public_betterleaks_deny
+#print axioms PolicyGuard.Properties.humanApproved_noninterference_deploy_betterleaks_deny
+#print axioms PolicyGuard.Properties.humanApproved_noninterference_sanitization_deny
+#print axioms PolicyGuard.Properties.humanApproved_noninterference_prApproveOrMerge
+#print axioms PolicyGuard.Properties.recoverable_noninterference_strict_actions
+#print axioms PolicyGuard.Properties.missingFacts_nodup
+#print axioms PolicyGuard.Properties.missingFacts_mem_knownFactNames
+#print axioms PolicyGuard.Properties.hard_deny_only_on_hygiene_actions
+#print axioms PolicyGuard.Properties.recoverable_actions_equiv
+#print axioms PolicyGuard.Properties.human_only_actions_equiv

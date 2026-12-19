@@ -1,9 +1,12 @@
 name = "policy-guard"
 version = "0.1.0"
-defaultTargets = ["PolicyGuard", "policy-guard-lean"]
+defaultTargets = ["PolicyGuard", "PolicyGuardProperties", "policy-guard-lean"]
 
 [[lean_lib]]
 name = "PolicyGuard"
+
+[[lean_lib]]
+name = "PolicyGuardProperties"
 
 [[lean_exe]]
 name = "policy-guard-lean"

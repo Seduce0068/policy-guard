@@ -7,9 +7,10 @@ verified Lean 4 decision kernel with Rust runtime enforcement wrappers.
 
 | Component | Path | Role |
 | --- | --- | --- |
-| Formal Policy Kernel | [`PolicyGuard.lean`](../PolicyGuard.lean) | Defines `Action`, `Decision`, `Facts`, `missingFacts`, `allowed`, `decide`, and 32 safety theorems |
+| Formal Policy Kernel | [`PolicyGuard.lean`](../PolicyGuard.lean) | Defines `Action`, `Decision`, `Facts`, `missingFacts`, `allowed`, `decide`, and core safety theorems |
+| Compositional Security Properties | [`PolicyGuardProperties.lean`](../PolicyGuardProperties.lean) | Proves decision lattice laws, compound chain fail-closed monotonicity, fact monotonicity, privilege non-interference, and `missingFacts` integrity |
 | CLI Entrypoint | [`Main.lean`](../Main.lean) | Parses `--action` and boolean fact flags, emits JSON `{decision, allowed, missing_facts}` |
-| Axiom Audit | [`CheckAxioms.lean`](../CheckAxioms.lean) | Verifies all 32 theorems depend only on standard Lean axioms (no `sorryAx` or custom axioms) |
+| Axiom Audit | [`CheckAxioms.lean`](../CheckAxioms.lean), [`CheckPropertiesAxioms.lean`](../CheckPropertiesAxioms.lean) | Verifies all theorems depend only on standard Lean axioms (no `sorryAx` or custom axioms) |
 | CLI Wrapper | [`policy-guard.rs`](../policy-guard.rs) | Gathers local repo/git/hygiene facts and invokes the Lean kernel fail-closed |
 | Agent Hook | [`agy-policy-hook.rs`](../agy-policy-hook.rs) | Inspects shell/tool invocations before execution and maps decisions to hook exit codes |
 | Git Hooks | [`.githooks/`](../.githooks/) | Local `pre-commit` and `pre-push` PII/secret hygiene gates |
@@ -58,11 +59,13 @@ Duplicate `--action` flags and unknown flags are rejected with a non-zero exit c
 ## Verification Commands
 
 ```bash
-# Lean 4 kernel build & axiom check
-lake build
+# Lean 4 kernel & properties build & axiom checks
+lake build --wfail
 lake env lean CheckAxioms.lean
+lake env lean CheckPropertiesAxioms.lean
 
-# Rust wrapper & hook unit tests
+# Rust wrapper, hook, and pass2 E2E unit tests
 rustc --edition 2024 --test policy-guard.rs -o /tmp/policy-guard-test && /tmp/policy-guard-test
 rustc --edition 2024 --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test && /tmp/agy-policy-hook-test
+rustc --edition 2024 -D warnings --test tests/pass2_e2e.rs -o /tmp/pass2-e2e-test && /tmp/pass2-e2e-test
 ```
