@@ -12,7 +12,7 @@ Operational guide for contributors and AI agents working on `policy-guard`.
     - `publicPushSanitization`
     - `commitPush` with `repoIsPublic = true` and `betterleaksPassed = false`
     - `deploy` with `betterleaksPassed = false`
-- `CheckAxioms.lean` verifies all 32 theorems depend only on the Lean standard allowlist (`propext`, `Classical.choice`, `Quot.sound`) — zero `sorryAx`, zero custom axioms.
+- `CheckAxioms.lean` verifies all 58 theorems depend only on the Lean standard allowlist (`propext`, `Classical.choice`, `Quot.sound`) — zero `sorryAx`, zero custom axioms (CI enforces 100% coverage of every `theorem` in `PolicyGuard.lean`).
 - `Main.lean` compiles to `.lake/build/bin/policy-guard-lean`:
   - Exit `0`: `allowed = true` (`"decision":"allow"`)
   - Exit `1`: `allowed = false` (`"decision":"force_ask"` or `"deny"`)
