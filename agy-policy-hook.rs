@@ -1196,7 +1196,21 @@ fn is_safe_tmp_target(target: &str) -> bool {
     if components.iter().all(|c| *c == "." || *c == "*") {
         return false;
     }
-    true
+    // 文字列が /tmp/ でも、既存部分に symlink があれば実体は /tmp 外を指し得る。
+    // 最も近い既存祖先を canonicalize し、実体が /tmp 配下に留まることを確認する。
+    let Ok(tmp_root) = fs::canonicalize("/tmp") else {
+        return true;
+    };
+    let mut probe = Path::new(target);
+    loop {
+        if let Ok(canonical) = fs::canonicalize(probe) {
+            return canonical == tmp_root || canonical.starts_with(&tmp_root);
+        }
+        match probe.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+            _ => return false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3185,6 +3199,23 @@ mod tests {
             vec![MatchedAction::DestructiveDelete]
         );
         assert!(classify_cmd_line("rm ./single-file.txt").is_empty());
+    }
+
+    #[test]
+    fn safe_tmp_target_rejects_symlink_escape() {
+        let base = Path::new("/tmp").join(format!("pg-safe-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let outside = std::env::current_dir().unwrap();
+        let link = base.join("escape");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(unix)]
+        assert!(!is_safe_tmp_target(link.to_str().unwrap()));
+        assert!(is_safe_tmp_target(
+            base.join("plain/new").to_str().unwrap()
+        ));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
