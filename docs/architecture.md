@@ -51,8 +51,9 @@ Duplicate `--action` flags and unknown flags are rejected with a non-zero exit c
 1. **Kernel soundness**: `PolicyGuard.allowed_iff_no_missing` and
    `PolicyGuard.decide_allow_iff_no_missing` prove an action is allowed if and only if
    `missingFacts` is empty.
-2. **Axiom hygiene**: `CheckAxioms.lean` prints axioms for all 32 theorems; CI fails if any
-   theorem introduces `sorryAx` or non-standard axioms.
+2. **Axiom hygiene**: `CheckAxioms.lean` and `CheckPropertiesAxioms.lean` print axioms for all
+   58 kernel theorems and 35 compositional properties theorems; CI fails if any theorem
+   introduces `sorryAx` or non-standard axioms.
 3. **Runtime wrappers**: `policy-guard.rs` and `agy-policy-hook.rs` fail closed when inputs are
    unparseable, required scanners fail, or the Lean binary is unavailable.
 

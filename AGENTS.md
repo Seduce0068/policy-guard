@@ -12,7 +12,10 @@ Operational guide for contributors and AI agents working on `policy-guard`.
     - `publicPushSanitization`
     - `commitPush` with `repoIsPublic = true` and `betterleaksPassed = false`
     - `deploy` with `betterleaksPassed = false`
-- `CheckAxioms.lean` verifies all 58 theorems depend only on the Lean standard allowlist (`propext`, `Classical.choice`, `Quot.sound`) — zero `sorryAx`, zero custom axioms (CI enforces 100% coverage of every `theorem` in `PolicyGuard.lean`).
+- `CheckAxioms.lean` and `CheckPropertiesAxioms.lean` verify all 58 kernel theorems and 35
+  compositional properties theorems depend only on the Lean standard allowlist (`propext`,
+  `Classical.choice`, `Quot.sound`) — zero `sorryAx`, zero custom axioms (CI enforces 100%
+  coverage of every `theorem` in `PolicyGuard.lean` and `PolicyGuardProperties.lean`).
 - `Main.lean` compiles to `.lake/build/bin/policy-guard-lean`:
   - Exit `0`: `allowed = true` (`"decision":"allow"`)
   - Exit `1`: `allowed = false` (`"decision":"force_ask"` or `"deny"`)
@@ -28,6 +31,7 @@ Run all applicable checks for the files you modified:
 # 1. Lean 4 build & axiom gate (required whenever *.lean or lakefile.toml changes)
 lake build --wfail
 lake env lean CheckAxioms.lean
+lake env lean CheckPropertiesAxioms.lean
 
 # 2. Rust strict build & unit tests (required whenever *.rs changes)
 tail -n +2 policy-guard.rs > /tmp/policy-guard.rs
