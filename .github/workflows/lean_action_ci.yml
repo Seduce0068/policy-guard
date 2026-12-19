@@ -21,6 +21,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Lean & Build
         uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
@@ -31,25 +33,35 @@ jobs:
         run: |
           set -euo pipefail
           # Ensure every theorem in PolicyGuard.lean is audited by CheckAxioms.lean
-          declared="$(grep -E '^theorem [A-Za-z0-9_]+' PolicyGuard.lean | awk '{print $2}' | LC_ALL=C sort -u)"
-          checked="$(grep -E '^#print axioms PolicyGuard\.[A-Za-z0-9_]+$' CheckAxioms.lean | sed 's/^#print axioms PolicyGuard\.//' | LC_ALL=C sort -u)"
-          missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$declared") <(printf '%s\n' "$checked"))"
-          if [ -n "$missing" ]; then
-            echo "::error::Theorems missing from CheckAxioms.lean: $missing"
-            exit 1
-          fi
-
-          out="$(lake env lean CheckAxioms.lean 2>&1)"
-          echo "$out"
-          if echo "$out" | grep -E "sorryAx|error:"; then
-            echo "::error::Forbidden axiom or Lean error detected."
-            exit 1
-          fi
-          unexpected="$(echo "$out" | grep 'depends on axioms:' | grep -Ev '^.+depends on axioms: \[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]$' || true)"
-          if [ -n "$unexpected" ]; then
-            echo "::error::Unexpected axiom detected: $unexpected"
-            exit 1
-          fi
+          # Ensure every theorem in each Lean module is audited by its checker file,
+          # and that no checker output introduces sorryAx or a custom axiom.
+          audit_axioms() {
+            local module="$1"
+            local checker="$2"
+            local prefix="$3"
+            local prefix_re="${prefix//./\\.}"
+            local declared checked missing out unexpected
+            declared="$(grep -E '^theorem [A-Za-z0-9_]+' "$module" | awk '{print $2}' | LC_ALL=C sort -u)"
+            checked="$(grep -E "^#print axioms ${prefix_re}[A-Za-z0-9_]+$" "$checker" | sed "s/^#print axioms ${prefix_re}//" | LC_ALL=C sort -u)"
+            missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$declared") <(printf '%s\n' "$checked"))"
+            if [ -n "$missing" ]; then
+              echo "::error::Theorems missing from $checker: $missing"
+              exit 1
+            fi
+            out="$(lake env lean "$checker" 2>&1)"
+            echo "$out"
+            if echo "$out" | grep -E "sorryAx|error:"; then
+              echo "::error::Forbidden axiom or Lean error detected in $checker."
+              exit 1
+            fi
+            unexpected="$(echo "$out" | grep 'depends on axioms:' | grep -Ev '^.+depends on axioms: \[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]$' || true)"
+            if [ -n "$unexpected" ]; then
+              echo "::error::Unexpected axiom detected in $checker: $unexpected"
+              exit 1
+            fi
+          }
+          audit_axioms PolicyGuard.lean CheckAxioms.lean "PolicyGuard."
+          audit_axioms PolicyGuardProperties.lean CheckPropertiesAxioms.lean "PolicyGuard.Properties."
 
       - name: Deterministic CLI Smoke Tests (policy-guard-lean)
         run: |
@@ -192,6 +204,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
