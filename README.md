@@ -12,8 +12,12 @@ guard rules, theorem maintenance discipline, and verification checklist.
   (with compile-time round-trip/soundness proofs), `Decision` (`allow` /
   `forceAsk` / `deny`), `Facts` (including `recoverable : Bool`),
   `missingFacts`, `allowed`, `decide`, and 58 formal safety/liveness theorems.
-- `CheckAxioms.lean`: runs `#print axioms` on all 58 theorems (with CI coverage
-  enforcement) to verify zero `sorryAx` and zero custom axioms.
+- `PolicyGuardProperties.lean`: 35 compositional properties (decision lattice
+  laws, chain fail-closed monotonicity, privilege non-interference,
+  `missingFacts` integrity).
+- `CheckAxioms.lean` / `CheckPropertiesAxioms.lean`: run `#print axioms` on all
+  93 theorems (with CI coverage enforcement) to verify zero `sorryAx` and zero
+  custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
   `.lake/build/bin/policy-guard-lean`.
 - `policy-guard.rs`: `rust-script` wrapper (edition 2024,
@@ -44,6 +48,7 @@ guard rules, theorem maintenance discipline, and verification checklist.
 cd /path/to/policy-guard
 ~/.elan/bin/lake build --wfail
 ~/.elan/bin/lake env lean CheckAxioms.lean
+~/.elan/bin/lake env lean CheckPropertiesAxioms.lean
 tail -n +2 policy-guard.rs > /tmp/policy-guard.rs
 rustc --edition 2024 -D warnings --test /tmp/policy-guard.rs -o /tmp/policy-guard-test && /tmp/policy-guard-test
 rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test && /tmp/agy-policy-hook-test
