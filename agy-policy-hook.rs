@@ -1908,6 +1908,47 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                 _ => {}
             }
         }
+        "find" => {
+            let mut delete = false;
+            let mut destructive_exec = false;
+            let mut paths: Vec<&str> = Vec::new();
+            let mut in_paths = true;
+            let mut i = 0;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if in_paths && !a.starts_with('-') {
+                    paths.push(a);
+                } else {
+                    in_paths = false;
+                }
+                if a == "-delete" {
+                    delete = true;
+                }
+                if matches!(a, "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    if let Some(cmd) = rest.get(i + 1) {
+                        let b = basename(cmd);
+                        if matches!(
+                            b,
+                            "rm" | "rmdir" | "shred" | "unlink" | "truncate" | "dd"
+                                | "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "fish"
+                        ) {
+                            destructive_exec = true;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let unsafe_delete =
+                delete && (paths.is_empty() || paths.iter().any(|p| !is_safe_tmp_target(p)));
+            if unsafe_delete || destructive_exec {
+                actions.push(MatchedAction::DestructiveDelete);
+            }
+        }
+        "shred" => {
+            if !has_help_flag(rest) {
+                actions.push(MatchedAction::DestructiveDelete);
+            }
+        }
         _ => {}
     }
     actions
@@ -3144,6 +3185,38 @@ mod tests {
             vec![MatchedAction::DestructiveDelete]
         );
         assert!(classify_cmd_line("rm ./single-file.txt").is_empty());
+    }
+
+    #[test]
+    fn detects_find_delete_and_destructive_exec() {
+        assert_eq!(
+            classify_cmd_line("find . -delete"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("find /srv/data -name '*.tmp' -delete"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("find . -exec rm -rf {} \\;"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("find . -exec sh -c 'rm -rf important' \\;"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("find . -exec shred -u {} \\;"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(classify_cmd_line("find . -name '*.rs' -print").is_empty());
+        assert!(classify_cmd_line("find . -exec grep -n TODO {} \\;").is_empty());
+        assert!(classify_cmd_line("find /tmp/scratch -delete").is_empty());
+        assert_eq!(
+            classify_cmd_line("shred -u secret.txt"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(classify_cmd_line("shred --help").is_empty());
     }
 
     #[test]
