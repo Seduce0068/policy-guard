@@ -1963,6 +1963,66 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                 actions.push(MatchedAction::DestructiveDelete);
             }
         }
+        "dd" => {
+            if has_help_flag(rest) {
+                return actions;
+            }
+            let mut target: Option<String> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if let Some(v) = a.strip_prefix("of=") {
+                    target = Some(v.to_string());
+                } else if a == "of" {
+                    if let Some(v) = rest.get(i + 1) {
+                        target = Some(v.clone());
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            if let Some(t) = target {
+                if !is_safe_tmp_target(&t) {
+                    actions.push(MatchedAction::DestructiveDelete);
+                }
+            }
+        }
+        "truncate" => {
+            if has_help_flag(rest) {
+                return actions;
+            }
+            let mut targets: Vec<&str> = Vec::new();
+            let mut double_dash = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let a = rest[i].as_str();
+                if !double_dash && a == "--" {
+                    double_dash = true;
+                    i += 1;
+                    continue;
+                }
+                if !double_dash && a.starts_with('-') && a != "-" {
+                    // consume value-taking options
+                    if a == "-s" || a == "--size" {
+                        i += 1; // skip the size value
+                    } else if let Some(v) = a.strip_prefix("--size=") {
+                        let _ = v;
+                    } else if a.starts_with("-s") && a.len() > 2 {
+                        // -s0 combined, value already in same token
+                    }
+                    i += 1;
+                    continue;
+                }
+                targets.push(a);
+                i += 1;
+            }
+            for t in &targets {
+                if !is_safe_tmp_target(t) {
+                    actions.push(MatchedAction::DestructiveDelete);
+                    break;
+                }
+            }
+        }
         _ => {}
     }
     actions
@@ -3248,6 +3308,34 @@ mod tests {
             vec![MatchedAction::DestructiveDelete]
         );
         assert!(classify_cmd_line("shred --help").is_empty());
+    }
+
+    #[test]
+    fn detects_dd_and_truncate_destructive() {
+        assert_eq!(
+            classify_cmd_line("dd of=secret.img"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("dd if=/dev/zero of=disk.img bs=1M count=1"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("dd of /tmp/scratch"),
+            vec![]
+        );
+        // /tmp safe target is not gated.
+        assert!(classify_cmd_line("dd of=/tmp/scratch").is_empty());
+        assert_eq!(
+            classify_cmd_line("truncate -s 0 secret.txt"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("truncate --size=0 secret.txt"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(classify_cmd_line("truncate -s 0 /tmp/scratch").is_empty());
+        assert!(classify_cmd_line("truncate --help").is_empty());
     }
 
     #[test]
