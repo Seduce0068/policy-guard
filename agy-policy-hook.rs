@@ -337,9 +337,10 @@ impl HookDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Segment {
     tokens: Vec<String>,
+    redirect_targets: Vec<String>,
 }
 
-fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
+fn decode_ansi_c_quote_bytes(chars: &[char], start: usize) -> (Vec<u8>, usize) {
     let mut out_bytes: Vec<u8> = Vec::new();
     let push_char = |buf: &mut Vec<u8>, ch: char| {
         let mut tmp = [0u8; 4];
@@ -349,7 +350,7 @@ fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
     while i < chars.len() {
         let c = chars[i];
         if c == '\'' {
-            return (String::from_utf8_lossy(&out_bytes).into_owned(), i + 1);
+            return (out_bytes, i + 1);
         }
         if c == '\\' && i + 1 < chars.len() {
             let esc = chars[i + 1];
@@ -410,14 +411,16 @@ fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
         push_char(&mut out_bytes, c);
         i += 1;
     }
-    (String::from_utf8_lossy(&out_bytes).into_owned(), i)
+    (out_bytes, i)
 }
 
 fn split_shell_segments(cmd: &str) -> Vec<Segment> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut segments: Vec<Segment> = Vec::new();
     let mut current_tokens: Vec<String> = Vec::new();
+    let mut current_redirects: Vec<String> = Vec::new();
     let mut current_tok = String::new();
+    let mut pending_ansi_bytes: Vec<u8> = Vec::new();
     let mut in_token = false;
     let mut tok_had_quotes = false;
     let mut skip_next_redirect_target = false;
@@ -425,29 +428,41 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
     let mut in_double = false;
     let mut i = 0;
 
+    let flush_ansi = |tok: &mut String, pending: &mut Vec<u8>| {
+        if !pending.is_empty() {
+            tok.push_str(&String::from_utf8_lossy(pending));
+            pending.clear();
+        }
+    };
     let flush_tok = |tok: &mut String,
+                     pending: &mut Vec<u8>,
                      active: &mut bool,
                      had_quotes: &mut bool,
                      skip_redir: &mut bool,
-                     tokens: &mut Vec<String>| {
+                     tokens: &mut Vec<String>,
+                     redirects: &mut Vec<String>| {
+        flush_ansi(tok, pending);
         if *active || !tok.is_empty() {
             let val = std::mem::take(tok);
             *active = false;
             *had_quotes = false;
             if *skip_redir {
                 *skip_redir = false;
+                redirects.push(val);
             } else {
                 tokens.push(val);
             }
         }
     };
     let flush_seg = |tokens: &mut Vec<String>,
+                     redirects: &mut Vec<String>,
                      skip_redir: &mut bool,
                      segments: &mut Vec<Segment>| {
         *skip_redir = false;
-        if !tokens.is_empty() {
+        if !tokens.is_empty() || !redirects.is_empty() {
             segments.push(Segment {
                 tokens: std::mem::take(tokens),
+                redirect_targets: std::mem::take(redirects),
             });
         }
     };
@@ -458,6 +473,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             if c == '\'' {
                 in_single = false;
             } else {
+                flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                 current_tok.push(c);
             }
             i += 1;
@@ -473,12 +489,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 let next = chars[i + 1];
                 if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
                     if next != '\n' {
+                        flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                         current_tok.push(next);
                     }
                     i += 2;
                     continue;
                 }
             }
+            flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
             current_tok.push(c);
             i += 1;
             continue;
@@ -496,6 +514,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 if i + 1 < chars.len() {
                     let next = chars[i + 1];
                     if next != '\n' {
+                        flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                         current_tok.push(next);
                     }
                     i += 2;
@@ -518,8 +537,8 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '$' if i + 1 < chars.len() && chars[i + 1] == '\'' => {
                 in_token = true;
                 tok_had_quotes = true;
-                let (decoded, next_i) = decode_ansi_c_quote(&chars, i + 2);
-                current_tok.push_str(&decoded);
+                let (decoded_bytes, next_i) = decode_ansi_c_quote_bytes(&chars, i + 2);
+                pending_ansi_bytes.extend_from_slice(&decoded_bytes);
                 i = next_i;
             }
             '$' if i + 1 < chars.len() && chars[i + 1] == '"' => {
@@ -531,31 +550,37 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             ' ' | '\t' | '\r' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
                 i += 1;
             }
             ';' | '\n' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 i += 1;
             }
             '&' if i + 1 < chars.len() && chars[i + 1] == '>' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
                 if i + 2 < chars.len() && chars[i + 2] == '>' {
                     i += 3;
@@ -567,12 +592,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '&' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 if i + 1 < chars.len() && chars[i + 1] == '&' {
                     i += 2;
                 } else {
@@ -582,12 +609,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '|' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 if i + 1 < chars.len() && chars[i + 1] == '|' {
                     i += 2;
                 } else {
@@ -598,17 +627,20 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 // Process substitution `<(...)` / `>(...)`: split so the inner command is evaluated.
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 i += 2;
             }
             '<' | '>' => {
                 // Shell redirection: discard preceding unquoted fd digits (e.g. `2>` in `2>&1`).
                 if !tok_had_quotes
+                    && pending_ansi_bytes.is_empty()
                     && !current_tok.is_empty()
                     && current_tok.chars().all(|ch| ch.is_ascii_digit())
                 {
@@ -617,10 +649,12 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 } else {
                     flush_tok(
                         &mut current_tok,
+                        &mut pending_ansi_bytes,
                         &mut in_token,
                         &mut tok_had_quotes,
                         &mut skip_next_redirect_target,
                         &mut current_tokens,
+                        &mut current_redirects,
                     );
                 }
                 if c == '<' && i + 2 < chars.len() && chars[i + 1] == '<' && (chars[i + 2] == '<' || chars[i + 2] == '-') {
@@ -640,16 +674,19 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '(' | ')' | '{' | '}' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 i += 1;
             }
             '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
                 in_token = true;
+                flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                 current_tok.push('$');
                 current_tok.push('{');
                 i += 2;
@@ -673,6 +710,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             }
             _ => {
                 in_token = true;
+                flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                 current_tok.push(c);
                 i += 1;
             }
@@ -681,12 +719,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
 
     flush_tok(
         &mut current_tok,
+        &mut pending_ansi_bytes,
         &mut in_token,
         &mut tok_had_quotes,
         &mut skip_next_redirect_target,
         &mut current_tokens,
+        &mut current_redirects,
     );
-    flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+    flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
     segments
 }
 
@@ -3417,6 +3457,11 @@ fn option_name_slice(tok: &str) -> &str {
 /// Shared Unicode smuggling / Bidi / homoglyph check over decoded segment
 /// tokens (covering wrapper prefixes, stripped command name, and option names).
 fn check_tokens_unicode_smuggling(tokens: &[String]) -> Option<HookDecision> {
+    if tokens.iter().any(|t| t.contains('\0')) {
+        return Some(HookDecision::force_ask(
+            "[policy-guard/Lean4] 【確認要】コマンドトークンに NUL バイト（U+0000）が含まれています（argv 切り詰め回避リスク / fail-closed）",
+        ));
+    }
     let bidi_count: usize = tokens
         .iter()
         .map(|t| t.chars().filter(|&c| is_bidi_control(c)).count())
@@ -3493,6 +3538,34 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
     }
 
     for seg in split_shell_segments(cmd_line) {
+        if !seg.redirect_targets.is_empty() {
+            if seg.redirect_targets.iter().any(|t| t.contains('\0')) {
+                let r_dec = HookDecision::force_ask(
+                    "[policy-guard/Lean4] 【確認要】リダイレクト先トークンに NUL バイト（U+0000）が含まれています（argv 切り詰め回避リスク / fail-closed）",
+                );
+                if r_dec.kind > best.kind {
+                    best = r_dec;
+                }
+            }
+            let r_bidi_count: usize = seg
+                .redirect_targets
+                .iter()
+                .map(|t| t.chars().filter(|&c| is_bidi_control(c)).count())
+                .sum();
+            if r_bidi_count > 0 {
+                let first_cp = seg
+                    .redirect_targets
+                    .iter()
+                    .find_map(|t| first_matching_codepoint(t, is_bidi_control))
+                    .unwrap_or_default();
+                let r_dec = HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] 【確認要】リダイレクト先トークン（デコード後）に Unicode Bidi 制御文字（{first_cp}）が {r_bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
+                ));
+                if r_dec.kind > best.kind {
+                    best = r_dec;
+                }
+            }
+        }
         if let Some(u_dec) = check_tokens_unicode_smuggling(&seg.tokens) {
             if u_dec.kind > best.kind {
                 best = u_dec;
@@ -5681,6 +5754,34 @@ mod tests {
         assert!(is_invisible_smuggling_char('\u{e0041}'));
         assert!(is_invisible_smuggling_char('\u{00ad}'));
         assert!(is_bidi_control('\u{200e}'));
+    }
+
+    #[test]
+    fn unicode_split_ansi_c_nul_and_redirect_force_ask() {
+        let cwd = Path::new("/tmp");
+        // Adjacent ANSI-C quote fragments forming UTF-8 Bidi (U+202E) and homoglyph (U+0456).
+        let dec_split_hex = evaluate_cmdline(r"echo $'\xe2'$'\x80\xae'", cwd, 0);
+        assert_eq!(dec_split_hex.kind, DecisionKind::ForceAsk);
+        assert!(dec_split_hex.reason.contains("Bidi") && dec_split_hex.reason.contains("U+202E"));
+        let dec_split_oct = evaluate_cmdline(r"echo $'\342'$'\200'$'\256'", cwd, 0);
+        assert_eq!(dec_split_oct.kind, DecisionKind::ForceAsk);
+        assert!(dec_split_oct.reason.contains("Bidi") && dec_split_oct.reason.contains("U+202E"));
+        let dec_split_h = evaluate_cmdline(r"g$'\xd1'$'\x96't status", cwd, 0);
+        assert_eq!(dec_split_h.kind, DecisionKind::ForceAsk);
+        assert!(dec_split_h.reason.contains("U+0456"));
+
+        // NUL byte argv truncation mismatch must fail-closed (ForceAsk).
+        let dec_nul_git = evaluate_cmdline(r"git push $'--force\x00x' origin main", cwd, 0);
+        assert_eq!(dec_nul_git.kind, DecisionKind::ForceAsk);
+        assert!(dec_nul_git.reason.contains("U+0000"));
+        let dec_nul_rm = evaluate_cmdline(r"$'rm\x00x' -rf ./important", cwd, 0);
+        assert_eq!(dec_nul_rm.kind, DecisionKind::ForceAsk);
+        assert!(dec_nul_rm.reason.contains("U+0000"));
+
+        // Decoded Bidi control in redirect target must not be silently dropped.
+        let dec_redir = evaluate_cmdline(r"echo hi > $'\u202e'file", cwd, 0);
+        assert_eq!(dec_redir.kind, DecisionKind::ForceAsk);
+        assert!(dec_redir.reason.contains("Bidi") && dec_redir.reason.contains("U+202E"));
     }
 
     #[test]
