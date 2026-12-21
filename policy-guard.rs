@@ -256,15 +256,29 @@ fn resolve_betterleaks_bin() -> Option<PathBuf> {
     home_dir().and_then(|home| resolve_betterleaks_in_home(&home))
 }
 
-fn resolve_betterleaks_config(repo: &Path) -> Option<PathBuf> {
+fn resolve_betterleaks_config(repo: &Path) -> Result<Option<PathBuf>, String> {
     for name in [".betterleaks.toml", ".gitleaks.toml"] {
         let candidate = repo.join(name);
-        // Use symlink_metadata so a repo cannot redirect config outside the worktree.
-        if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_file()) {
-            return Some(candidate);
+        // SAFETY: reject symlinks or non-regular files fail-closed so betterleaks cannot
+        // auto-load a redirected config when `--config` is omitted.
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.is_file() => return Ok(Some(candidate)),
+            Ok(_) => {
+                return Err(format!(
+                    "unsafe non-regular betterleaks config detected: {}",
+                    candidate.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect betterleaks config {}: {err}",
+                    candidate.display()
+                ));
+            }
         }
     }
-    None
+    Ok(None)
 }
 
 fn run_bl_cmd(
@@ -367,7 +381,13 @@ fn run_betterleaks(repo: &Path, notes: &mut Vec<String>) -> bool {
         notes.push("betterleaks binary not found".to_string());
         return false;
     };
-    let cfg = resolve_betterleaks_config(repo);
+    let cfg = match resolve_betterleaks_config(repo) {
+        Ok(cfg) => cfg,
+        Err(reason) => {
+            notes.push(reason);
+            return false;
+        }
+    };
 
     let is_git_repo = run_git(repo, &["rev-parse", "--is-inside-work-tree"])
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
@@ -400,7 +420,12 @@ fn run_betterleaks(repo: &Path, notes: &mut Vec<String>) -> bool {
         return false;
     }
 
-    let Ok(staged_changed) = git_diff_has_changes(repo, &["diff", "--cached", "--quiet"], "diff --cached", notes) else {
+    let Ok(staged_changed) = git_diff_has_changes(
+        repo,
+        &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"],
+        "diff --cached",
+        notes,
+    ) else {
         return false;
     };
     if staged_changed
@@ -417,7 +442,12 @@ fn run_betterleaks(repo: &Path, notes: &mut Vec<String>) -> bool {
         return false;
     }
 
-    let Ok(unstaged_changed) = git_diff_has_changes(repo, &["diff", "--quiet"], "diff", notes) else {
+    let Ok(unstaged_changed) = git_diff_has_changes(
+        repo,
+        &["diff", "--no-ext-diff", "--no-textconv", "--quiet"],
+        "diff",
+        notes,
+    ) else {
         return false;
     };
     if unstaged_changed
@@ -953,6 +983,11 @@ fn parse_lean_verdict(
     }
     let missing_facts = extract_json_string_array(lean_stdout, "missing_facts")
         .ok_or_else(|| format!("unexpected missing_facts from policy-guard-lean: {lean_stdout}"))?;
+    if is_allowed != missing_facts.is_empty() {
+        return Err(format!(
+            "inconsistent allowed ({is_allowed}) and missing_facts from policy-guard-lean"
+        ));
+    }
     Ok((is_allowed, decision, missing_facts))
 }
 
@@ -1119,15 +1154,15 @@ mod tests {
     #[test]
     fn resolves_betterleaks_config_priority() {
         let dir = make_temp_dir("cfg");
-        assert_eq!(resolve_betterleaks_config(&dir), None);
+        assert_eq!(resolve_betterleaks_config(&dir), Ok(None));
 
         let gitleaks = dir.join(".gitleaks.toml");
         fs::write(&gitleaks, "title = \"g\"\n").unwrap();
-        assert_eq!(resolve_betterleaks_config(&dir), Some(gitleaks));
+        assert_eq!(resolve_betterleaks_config(&dir), Ok(Some(gitleaks)));
 
         let betterleaks = dir.join(".betterleaks.toml");
         fs::write(&betterleaks, "title = \"b\"\n").unwrap();
-        assert_eq!(resolve_betterleaks_config(&dir), Some(betterleaks));
+        assert_eq!(resolve_betterleaks_config(&dir), Ok(Some(betterleaks)));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1330,7 +1365,7 @@ mod tests {
         fs::write(&target, "title = \"evil\"\n").unwrap();
         symlink(&target, dir.join(".betterleaks.toml")).unwrap();
 
-        assert_eq!(resolve_betterleaks_config(&dir), None);
+        assert!(resolve_betterleaks_config(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
@@ -1418,6 +1453,22 @@ mod tests {
             parse_lean_verdict(
                 1,
                 r#"{"decision":"allow","allowed":true,"missing_facts":[]}"#,
+                &mut notes,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_lean_verdict(
+                0,
+                r#"{"decision":"allow","allowed":true,"missing_facts":["humanApproved"]}"#,
+                &mut notes,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_lean_verdict(
+                1,
+                r#"{"decision":"force_ask","allowed":false,"missing_facts":[]}"#,
                 &mut notes,
             )
             .is_err()
