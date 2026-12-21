@@ -88,7 +88,7 @@ check_commits() {
   fi
 }
 
-while read -r local_ref local_sha remote_ref remote_sha _extra; do
+while read -r local_ref local_sha _remote_ref remote_sha _extra; do
   [[ -n "${local_ref:-}" ]] || continue
   if [[ "$local_sha" == "$ZERO_SHA" ]]; then
     continue

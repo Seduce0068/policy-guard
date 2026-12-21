@@ -735,7 +735,7 @@ fn extract_command_substitutions(cmd: &str) -> Vec<String> {
         }
         if !in_double
             && c == '#'
-            && (i == 0 || matches!(chars[i - 1], ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | '{'))
+            && (i == 0 || matches!(chars[i - 1], ' ' | '\t' | '\n' | ';' | '&' | '|' | '('))
         {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
@@ -787,6 +787,18 @@ fn extract_command_substitutions(cmd: &str) -> Vec<String> {
                     continue;
                 }
                 if !sub_double {
+                    if sc == '#'
+                        && (i == start
+                            || matches!(
+                                chars[i - 1],
+                                ' ' | '\t' | '\n' | ';' | '&' | '|' | '('
+                            ))
+                    {
+                        while i < chars.len() && chars[i] != '\n' {
+                            i += 1;
+                        }
+                        continue;
+                    }
                     if sc == '(' {
                         depth += 1;
                     } else if sc == ')' {
@@ -899,6 +911,9 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                             | "--type"
                             | "--command-timeout"
                             | "--other-user"
+                    ) || short_opt_consumes_next_arg(
+                        arg,
+                        &['u', 'g', 'h', 'p', 'C', 'D', 'r', 't', 'T', 'U'],
                     ) {
                         idx += 2;
                     } else if arg.starts_with('-') {
@@ -916,7 +931,7 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-u" | "-C") {
+                    if matches!(arg, "-u" | "-C") || short_opt_consumes_next_arg(arg, &['u', 'C']) {
                         idx += 2;
                     } else if arg.starts_with('-') {
                         idx += 1;
@@ -944,7 +959,9 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         has_split_string = true;
                         break;
                     }
-                    if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
+                    if matches!(arg, "-u" | "-C" | "--unset" | "--chdir")
+                        || short_opt_consumes_next_arg(arg, &['u', 'C'])
+                    {
                         idx += 2;
                     } else if arg.starts_with('-') || is_env_assignment(arg) {
                         idx += 1;
@@ -964,7 +981,9 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-s" | "-k" | "--signal" | "--kill-after") {
+                    if matches!(arg, "-s" | "-k" | "--signal" | "--kill-after")
+                        || short_opt_consumes_next_arg(arg, &['s', 'k'])
+                    {
                         idx += 2;
                     } else if arg.starts_with('-') {
                         idx += 1;
@@ -985,7 +1004,9 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-n" | "--adjustment") {
+                    if matches!(arg, "-n" | "--adjustment")
+                        || short_opt_consumes_next_arg(arg, &['n'])
+                    {
                         idx += 2;
                     } else if arg.starts_with('-') {
                         idx += 1;
@@ -1005,7 +1026,8 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                     if matches!(
                         arg,
                         "-c" | "-n" | "-p" | "-P" | "-u" | "--class" | "--classdata"
-                    ) {
+                    ) || short_opt_consumes_next_arg(arg, &['c', 'n', 'p', 'P', 'u'])
+                    {
                         idx += 2;
                     } else if arg.starts_with('-') {
                         idx += 1;
@@ -1022,7 +1044,9 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         idx += 1;
                         break;
                     }
-                    if matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error") {
+                    if matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error")
+                        || short_opt_consumes_next_arg(arg, &['i', 'o', 'e'])
+                    {
                         idx += 2;
                     } else if arg.starts_with('-') {
                         idx += 1;
@@ -1054,24 +1078,28 @@ fn strip_command_prefixes(tokens: &[String]) -> &[String] {
                         idx += 1;
                         break;
                     }
+                    // SAFETY: `-l`, `-e`, `-i`, `--eof`, `--replace` take optional attached
+                    // values only in GNU xargs; treating them as consuming the next token
+                    // would swallow the command itself (e.g. `xargs -rl rm -rf /`).
                     if matches!(
                         arg,
                         "-a" | "-d"
                             | "-E"
                             | "-I"
                             | "-L"
-                            | "-l"
                             | "-n"
                             | "-P"
                             | "-s"
                             | "--arg-file"
                             | "--delimiter"
-                            | "--eof"
-                            | "--replace"
                             | "--max-lines"
                             | "--max-args"
                             | "--max-procs"
                             | "--max-chars"
+                            | "--process-slot-var"
+                    ) || short_opt_consumes_next_arg(
+                        arg,
+                        &['a', 'd', 'E', 'I', 'L', 'n', 'P', 's'],
                     ) {
                         idx += 2;
                     } else if arg.starts_with('-') {
@@ -1181,7 +1209,7 @@ fn short_opt_consumes_next_arg(arg: &str, short_value_opts: &[char]) -> bool {
     false
 }
 
-fn is_safe_tmp_target(target: &str) -> bool {
+fn is_safe_tmp_target_inner(target: &str, allow_final_glob: bool) -> bool {
     if !target.starts_with("/tmp/") {
         return false;
     }
@@ -1196,10 +1224,22 @@ fn is_safe_tmp_target(target: &str) -> bool {
     if components.iter().all(|c| *c == "." || *c == "*") {
         return false;
     }
+    let has_glob = |s: &str| s.contains('*') || s.contains('?') || s.contains('[');
+    if !allow_final_glob {
+        if components.iter().any(|c| has_glob(c)) {
+            return false;
+        }
+    } else if components[..components.len() - 1].iter().any(|c| has_glob(c))
+        || (target.ends_with('/') && has_glob(components[components.len() - 1]))
+    {
+        // A glob in a non-final component (e.g. `/tmp/link*/*`) or a glob with a trailing `/`
+        // (e.g. `/tmp/link*/`) can traverse symlinks out of `/tmp` after shell expansion.
+        return false;
+    }
     // 文字列が /tmp/ でも、既存部分に symlink があれば実体は /tmp 外を指し得る。
     // 最も近い既存祖先を canonicalize し、実体が /tmp 配下に留まることを確認する。
     let Ok(tmp_root) = fs::canonicalize("/tmp") else {
-        return true;
+        return false;
     };
     let mut probe = Path::new(target);
     loop {
@@ -1213,6 +1253,37 @@ fn is_safe_tmp_target(target: &str) -> bool {
     }
 }
 
+fn is_safe_tmp_target(target: &str) -> bool {
+    is_safe_tmp_target_inner(target, true)
+}
+
+fn is_safe_tmp_target_no_glob(target: &str) -> bool {
+    is_safe_tmp_target_inner(target, false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct GitRepoOverride {
+    chdir: Option<PathBuf>,
+    git_dir: Option<PathBuf>,
+    work_tree: Option<PathBuf>,
+}
+
+impl GitRepoOverride {
+    fn merge_with_env(&self, env_ov: &GitRepoOverride) -> GitRepoOverride {
+        let chdir = match (&env_ov.chdir, &self.chdir) {
+            (Some(e), Some(c)) if c.is_relative() => Some(e.join(c)),
+            (_, Some(c)) => Some(c.clone()),
+            (Some(e), None) => Some(e.clone()),
+            (None, None) => None,
+        };
+        GitRepoOverride {
+            chdir,
+            git_dir: self.git_dir.clone().or_else(|| env_ov.git_dir.clone()),
+            work_tree: self.work_tree.clone().or_else(|| env_ov.work_tree.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MatchedAction {
     ForcePush,
@@ -1220,15 +1291,15 @@ enum MatchedAction {
     DestructiveDelete,
     ExternalPublish,
     GitCommit {
-        repo_override: Option<PathBuf>,
+        repo_override: GitRepoOverride,
         include_worktree: bool,
     },
-    GitPublicPushCheck { repo_override: Option<PathBuf> },
+    GitPublicPushCheck { repo_override: GitRepoOverride },
 }
 
-fn parse_git_subcommand(args: &[String]) -> (Option<&str>, usize, Option<PathBuf>) {
+fn parse_git_subcommand(args: &[String]) -> (Option<&str>, usize, GitRepoOverride) {
     let mut i = 0;
-    let mut repo_override: Option<PathBuf> = None;
+    let mut ov = GitRepoOverride::default();
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--" {
@@ -1238,7 +1309,7 @@ fn parse_git_subcommand(args: &[String]) -> (Option<&str>, usize, Option<PathBuf
         if a == "-C" {
             if i + 1 < args.len() {
                 let p = PathBuf::from(&args[i + 1]);
-                repo_override = Some(match repo_override {
+                ov.chdir = Some(match ov.chdir {
                     Some(prev) if p.is_relative() => prev.join(p),
                     _ => p,
                 });
@@ -1251,28 +1322,51 @@ fn parse_git_subcommand(args: &[String]) -> (Option<&str>, usize, Option<PathBuf
             && !dir.is_empty()
         {
             let p = PathBuf::from(dir);
-            repo_override = Some(match repo_override {
+            ov.chdir = Some(match ov.chdir {
                 Some(prev) if p.is_relative() => prev.join(p),
                 _ => p,
             });
             i += 1;
             continue;
         }
+        if a == "--work-tree" {
+            if i + 1 < args.len() {
+                ov.work_tree = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(dir) = a.strip_prefix("--work-tree=") {
+            if !dir.is_empty() {
+                ov.work_tree = Some(PathBuf::from(dir));
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--git-dir" {
+            if i + 1 < args.len() {
+                ov.git_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if let Some(dir) = a.strip_prefix("--git-dir=") {
+            if !dir.is_empty() {
+                ov.git_dir = Some(PathBuf::from(dir));
+            }
+            i += 1;
+            continue;
+        }
         if matches!(
             a,
-            "-c" | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--super-prefix"
-                | "--exec-path"
-                | "--config-env"
+            "-c" | "--namespace" | "--super-prefix" | "--exec-path" | "--config-env"
         ) {
             i += 2;
             continue;
         }
-        if a.starts_with("--git-dir=")
-            || a.starts_with("--work-tree=")
-            || a.starts_with("--namespace=")
+        if a.starts_with("--namespace=")
             || a.starts_with("--exec-path=")
             || a.starts_with("--config-env=")
         {
@@ -1283,9 +1377,9 @@ fn parse_git_subcommand(args: &[String]) -> (Option<&str>, usize, Option<PathBuf
             i += 1;
             continue;
         }
-        return (Some(a), i + 1, repo_override);
+        return (Some(a), i + 1, ov);
     }
-    (None, i, repo_override)
+    (None, i, ov)
 }
 
 fn has_help_flag_with_value_opts(
@@ -1845,9 +1939,9 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                 idx += 1;
             }
             if pos.first() == Some(&"repo") {
-                if pos.get(1) == Some(&"create") && has_public_flag {
-                    actions.push(MatchedAction::ExternalPublish);
-                } else if pos.get(1) == Some(&"edit") && has_public_vis {
+                if (pos.get(1) == Some(&"create") && has_public_flag)
+                    || (pos.get(1) == Some(&"edit") && has_public_vis)
+                {
                     actions.push(MatchedAction::ExternalPublish);
                 } else if pos.get(1) == Some(&"delete") {
                     actions.push(MatchedAction::DestructiveDelete);
@@ -1924,42 +2018,66 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
         }
         "find" => {
             let mut delete = false;
+            let mut follow_symlinks = false;
             let mut destructive_exec = false;
             let mut paths: Vec<&str> = Vec::new();
             let mut in_paths = true;
             let mut i = 0;
             while i < rest.len() {
                 let a = rest[i].as_str();
-                if in_paths && !a.starts_with('-') {
-                    paths.push(a);
-                } else {
+                if in_paths {
+                    if matches!(a, "-L" | "-H") {
+                        follow_symlinks = true;
+                        i += 1;
+                        continue;
+                    }
+                    if a == "-P" || a.starts_with("-O") {
+                        i += 1;
+                        continue;
+                    }
+                    if a == "-D" {
+                        i += 2;
+                        continue;
+                    }
+                    if !a.starts_with('-') && a != "!" && a != "(" {
+                        paths.push(a);
+                        i += 1;
+                        continue;
+                    }
                     in_paths = false;
                 }
                 if a == "-delete" {
                     delete = true;
                 }
                 if matches!(a, "-exec" | "-execdir" | "-ok" | "-okdir") {
-                    if let Some(cmd) = rest.get(i + 1) {
-                        let b = basename(cmd);
-                        if matches!(
-                            b,
-                            "rm" | "rmdir" | "shred" | "unlink" | "truncate" | "dd"
-                                | "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "fish"
-                        ) {
-                            destructive_exec = true;
-                        }
+                    let exec_start = i + 1;
+                    let mut exec_end = exec_start;
+                    while exec_end < rest.len()
+                        && rest[exec_end] != ";"
+                        && rest[exec_end] != "+"
+                    {
+                        exec_end += 1;
+                    }
+                    if is_dangerous_find_exec(&rest[exec_start..exec_end], 0) {
+                        destructive_exec = true;
                     }
                 }
                 i += 1;
             }
-            let unsafe_delete =
-                delete && (paths.is_empty() || paths.iter().any(|p| !is_safe_tmp_target(p)));
+            let unsafe_delete = delete
+                && (follow_symlinks
+                    || paths.is_empty()
+                    || paths.iter().any(|p| !is_safe_tmp_target_no_glob(p)));
             if unsafe_delete || destructive_exec {
                 actions.push(MatchedAction::DestructiveDelete);
             }
         }
         "shred" => {
-            if !has_help_flag(rest) {
+            if !has_help_flag_with_value_opts(
+                rest,
+                &["--iterations", "--size", "--random-source"],
+                &['n', 's'],
+            ) {
                 actions.push(MatchedAction::DestructiveDelete);
             }
         }
@@ -1967,28 +2085,30 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
             if has_help_flag(rest) {
                 return actions;
             }
-            let mut target: Option<String> = None;
+            let mut has_unsafe_target = false;
             let mut i = 0usize;
             while i < rest.len() {
                 let a = rest[i].as_str();
                 if let Some(v) = a.strip_prefix("of=") {
-                    target = Some(v.to_string());
-                } else if a == "of" {
-                    if let Some(v) = rest.get(i + 1) {
-                        target = Some(v.clone());
-                        i += 1;
+                    if !is_safe_tmp_target_no_glob(v) {
+                        has_unsafe_target = true;
                     }
+                } else if a == "of"
+                    && let Some(v) = rest.get(i + 1)
+                {
+                    if !is_safe_tmp_target_no_glob(v) {
+                        has_unsafe_target = true;
+                    }
+                    i += 1;
                 }
                 i += 1;
             }
-            if let Some(t) = target {
-                if !is_safe_tmp_target(&t) {
-                    actions.push(MatchedAction::DestructiveDelete);
-                }
+            if has_unsafe_target {
+                actions.push(MatchedAction::DestructiveDelete);
             }
         }
         "truncate" => {
-            if has_help_flag(rest) {
+            if has_help_flag_with_value_opts(rest, &["--size", "--reference"], &['s', 'r']) {
                 return actions;
             }
             let mut targets: Vec<&str> = Vec::new();
@@ -2002,22 +2122,20 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                     continue;
                 }
                 if !double_dash && a.starts_with('-') && a != "-" {
-                    // consume value-taking options
-                    if a == "-s" || a == "--size" {
-                        i += 1; // skip the size value
-                    } else if let Some(v) = a.strip_prefix("--size=") {
-                        let _ = v;
-                    } else if a.starts_with("-s") && a.len() > 2 {
-                        // -s0 combined, value already in same token
+                    if matches!(a, "-s" | "--size" | "-r" | "--reference")
+                        || short_opt_consumes_next_arg(a, &['s', 'r'])
+                    {
+                        i += 2;
+                    } else {
+                        i += 1;
                     }
-                    i += 1;
                     continue;
                 }
                 targets.push(a);
                 i += 1;
             }
             for t in &targets {
-                if !is_safe_tmp_target(t) {
+                if !is_safe_tmp_target_no_glob(t) {
                     actions.push(MatchedAction::DestructiveDelete);
                     break;
                 }
@@ -2026,6 +2144,57 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
         _ => {}
     }
     actions
+}
+
+fn is_dangerous_find_exec(exec_tokens: &[String], depth: u8) -> bool {
+    if depth >= 4 {
+        return true;
+    }
+    let stripped = strip_command_prefixes(exec_tokens);
+    let Some(cmd) = stripped.first() else {
+        return false;
+    };
+    let b = basename(cmd);
+    if matches!(
+        b,
+        "rm" | "rmdir"
+            | "shred"
+            | "unlink"
+            | "truncate"
+            | "dd"
+            | "sh"
+            | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "fish"
+            | "eval"
+    ) {
+        return true;
+    }
+    if b == "env"
+        && let Some((inner, trailing)) = extract_env_split_string_with_trailing(stripped)
+    {
+        let combined = if trailing.is_empty() {
+            inner
+        } else {
+            let tail: Vec<String> = trailing.iter().map(|t| shell_quote_single(t)).collect();
+            if inner.trim().is_empty() {
+                tail.join(" ")
+            } else {
+                format!("{inner} {}", tail.join(" "))
+            }
+        };
+        let segs = split_shell_segments(&combined);
+        if segs.is_empty() {
+            return true;
+        }
+        return segs
+            .iter()
+            .any(|s| is_dangerous_find_exec(&s.tokens, depth + 1));
+    }
+    !classify_command(stripped).is_empty()
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -2166,23 +2335,61 @@ fn format_missing_facts(map: &BTreeMap<String, JsonVal>) -> String {
     "[]".to_string()
 }
 
-fn parse_lean_decision_json(stdout: &str, context_msg: &str) -> HookDecision {
+fn parse_lean_decision_json_with_code(
+    stdout: &str,
+    exit_code: Option<i32>,
+    context_msg: &str,
+) -> HookDecision {
     let Ok(JsonVal::Obj(map)) = JsonParser::parse_all(stdout.trim()) else {
         return HookDecision::force_ask(format!(
             "{context_msg} (invalid policy-guard-lean JSON; fail-closed)"
         ));
     };
+    let Some(JsonVal::Bool(is_allowed)) = map.get("allowed") else {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (missing or non-boolean allowed field; fail-closed)"
+        ));
+    };
+    let Some(missing_arr) = map.get("missing_facts").and_then(JsonVal::as_arr) else {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (missing or non-array missing_facts field; fail-closed)"
+        ));
+    };
+    if !missing_arr.iter().all(|v| v.as_str().is_some()) {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (non-string entry in missing_facts; fail-closed)"
+        ));
+    }
+    if *is_allowed != missing_arr.is_empty() {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (inconsistent allowed/missing_facts from policy-guard-lean; fail-closed)"
+        ));
+    }
+    if let Some(code) = exit_code
+        && (code == 0) != *is_allowed
+    {
+        return HookDecision::force_ask(format!(
+            "{context_msg} (inconsistent exit code {code} and allowed={is_allowed}; fail-closed)"
+        ));
+    }
     let missing = format_missing_facts(&map);
     match map.get("decision").and_then(JsonVal::as_str) {
-        Some("allow") => HookDecision::allow(),
-        Some("force_ask") => {
+        Some("allow") if *is_allowed => HookDecision::allow(),
+        Some("force_ask") if !*is_allowed => {
             HookDecision::force_ask(format!("{context_msg}（不足条件: {missing}）"))
         }
-        Some("deny") => HookDecision::deny(format!("{context_msg}（不足条件: {missing}）")),
+        Some("deny") if !*is_allowed => {
+            HookDecision::deny(format!("{context_msg}（不足条件: {missing}）"))
+        }
         _ => HookDecision::force_ask(format!(
-            "{context_msg} (unknown or missing lean decision; fail-closed)"
+            "{context_msg} (unknown or inconsistent lean decision; fail-closed)"
         )),
     }
+}
+
+#[cfg(test)]
+fn parse_lean_decision_json(stdout: &str, context_msg: &str) -> HookDecision {
+    parse_lean_decision_json_with_code(stdout, None, context_msg)
 }
 
 fn eval_lean_decision(action: &str, flags: &[&str], context_msg: &str) -> HookDecision {
@@ -2213,7 +2420,13 @@ fn eval_lean_decision(action: &str, flags: &[&str], context_msg: &str) -> HookDe
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    parse_lean_decision_json(&stdout, context_msg)
+    parse_lean_decision_json_with_code(&stdout, Some(code), context_msg)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedGitRepo {
+    repo: PathBuf,
+    conflict_reason: Option<String>,
 }
 
 fn resolve_repo_path(effective_cwd: &Path, override_opt: Option<&PathBuf>) -> PathBuf {
@@ -2224,14 +2437,169 @@ fn resolve_repo_path(effective_cwd: &Path, override_opt: Option<&PathBuf>) -> Pa
     }
 }
 
-fn resolve_betterleaks_config(repo: &Path) -> Option<PathBuf> {
+fn extract_git_env_overrides(prefix_tokens: &[String]) -> GitRepoOverride {
+    let mut ov = GitRepoOverride::default();
+    let mut i = 0;
+    while i < prefix_tokens.len() {
+        let tok = prefix_tokens[i].as_str();
+        if tok == "-C" || tok == "--chdir" {
+            if i + 1 < prefix_tokens.len() {
+                let p = PathBuf::from(&prefix_tokens[i + 1]);
+                ov.chdir = Some(match ov.chdir {
+                    Some(prev) if p.is_relative() => prev.join(p),
+                    _ => p,
+                });
+                i += 2;
+                continue;
+            }
+        } else if let Some(dir) = tok.strip_prefix("--chdir=") {
+            if !dir.is_empty() {
+                let p = PathBuf::from(dir);
+                ov.chdir = Some(match ov.chdir {
+                    Some(prev) if p.is_relative() => prev.join(p),
+                    _ => p,
+                });
+            }
+            i += 1;
+            continue;
+        } else if let Some(val) = tok.strip_prefix("GIT_DIR=")
+            && !val.is_empty()
+        {
+            ov.git_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = tok.strip_prefix("GIT_WORK_TREE=")
+            && !val.is_empty()
+        {
+            ov.work_tree = Some(PathBuf::from(val));
+        }
+        i += 1;
+    }
+    ov
+}
+
+fn resolve_git_repo_target(
+    effective_cwd: &Path,
+    ov: &GitRepoOverride,
+) -> Result<ResolvedGitRepo, String> {
+    let effective_dir = resolve_repo_path(effective_cwd, ov.chdir.as_ref());
+    let resolved_git_dir = ov
+        .git_dir
+        .as_ref()
+        .map(|gd| resolve_repo_path(&effective_dir, Some(gd)));
+    let resolved_work_tree = ov
+        .work_tree
+        .as_ref()
+        .map(|wt| resolve_repo_path(&effective_dir, Some(wt)));
+
+    if let Some(gd) = resolved_git_dir {
+        let is_dot_git = gd.file_name().and_then(|n| n.to_str()) == Some(".git");
+        let Some(repo_from_gd) = (if is_dot_git {
+            gd.parent().map(Path::to_path_buf)
+        } else {
+            None
+        }) else {
+            return Err(format!(
+                "explicit --git-dir/GIT_DIR ({}) does not point to a standard .git directory",
+                gd.display()
+            ));
+        };
+        let Ok(canon_gd) = fs::canonicalize(&gd) else {
+            return Err(format!(
+                "explicit --git-dir/GIT_DIR ({}) cannot be resolved",
+                gd.display()
+            ));
+        };
+        let Some(actual_gd_raw) = git_stdout(&repo_from_gd, &["rev-parse", "--absolute-git-dir"])
+        else {
+            return Err(format!(
+                "cannot verify git repository for --git-dir/GIT_DIR ({})",
+                gd.display()
+            ));
+        };
+        let actual_gd = PathBuf::from(actual_gd_raw.trim());
+        let canon_actual_gd = fs::canonicalize(&actual_gd).unwrap_or(actual_gd);
+        if canon_actual_gd != canon_gd {
+            return Err(format!(
+                "explicit --git-dir/GIT_DIR ({}) does not match parent work-tree git-dir",
+                gd.display()
+            ));
+        }
+        let canon_repo = fs::canonicalize(&repo_from_gd).unwrap_or_else(|_| repo_from_gd.clone());
+
+        let mut conflict_reason = None;
+        if let Some(wt) = resolved_work_tree {
+            let matches_wt = fs::canonicalize(&wt).is_ok_and(|c| c == canon_repo);
+            if !matches_wt {
+                conflict_reason = Some(format!(
+                    "--work-tree/GIT_WORK_TREE ({}) differs from --git-dir repository ({})",
+                    wt.display(),
+                    repo_from_gd.display()
+                ));
+            }
+        }
+        if conflict_reason.is_none() && ov.chdir.is_some() {
+            let chdir_repo = git_toplevel(&effective_dir)
+                .and_then(|t| fs::canonicalize(&t).ok())
+                .or_else(|| fs::canonicalize(&effective_dir).ok());
+            if chdir_repo.as_ref() != Some(&canon_repo) {
+                conflict_reason = Some(format!(
+                    "-C ({}) differs from --git-dir/GIT_DIR repository ({})",
+                    effective_dir.display(),
+                    repo_from_gd.display()
+                ));
+            }
+        }
+        return Ok(ResolvedGitRepo {
+            repo: repo_from_gd,
+            conflict_reason,
+        });
+    }
+
+    if let Some(wt) = resolved_work_tree {
+        let effective_top = git_toplevel(&effective_dir).and_then(|t| fs::canonicalize(&t).ok());
+        let canon_wt = fs::canonicalize(&wt).ok();
+        let conflict_reason = match (&effective_top, &canon_wt) {
+            (Some(top), Some(cwt)) if top == cwt => None,
+            _ => Some(format!(
+                "--work-tree/GIT_WORK_TREE ({}) differs from active git repository ({})",
+                wt.display(),
+                effective_dir.display()
+            )),
+        };
+        return Ok(ResolvedGitRepo {
+            repo: effective_dir,
+            conflict_reason,
+        });
+    }
+
+    Ok(ResolvedGitRepo {
+        repo: effective_dir,
+        conflict_reason: None,
+    })
+}
+
+fn resolve_betterleaks_config(repo: &Path) -> Result<Option<PathBuf>, String> {
     for name in [".betterleaks.toml", ".gitleaks.toml"] {
         let candidate = repo.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+        // SAFETY: reject symlinks or non-regular files fail-closed so betterleaks cannot
+        // auto-load a redirected config when `--config` is omitted.
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.is_file() => return Ok(Some(candidate)),
+            Ok(_) => {
+                return Err(format!(
+                    "unsafe non-regular betterleaks config detected: {}",
+                    candidate.display()
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect betterleaks config {}: {err}",
+                    candidate.display()
+                ));
+            }
         }
     }
-    None
+    Ok(None)
 }
 
 fn build_betterleaks_args(repo: &Path, cfg: Option<&Path>, staged: bool) -> Vec<OsString> {
@@ -2288,17 +2656,23 @@ fn check_git_commit_secrets(repo: &Path, include_worktree: bool) -> Option<HookD
     check_git_commit_secrets_with(repo, resolve_betterleaks_bin().as_deref(), include_worktree)
 }
 
+fn run_git_safe(repo: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    Command::new("git")
+        // INVARIANT: repository-local config must not start helper processes.
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+}
+
 fn check_git_commit_secrets_with(
     repo: &Path,
     bl_bin: Option<&Path>,
     include_worktree: bool,
 ) -> Option<HookDecision> {
-    let inside = match Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-    {
+    let inside = match run_git_safe(repo, &["rev-parse", "--is-inside-work-tree"]) {
         Ok(out) => out,
         Err(err) => {
             return Some(HookDecision::force_ask(format!(
@@ -2312,12 +2686,16 @@ fn check_git_commit_secrets_with(
         ));
     }
 
-    let diff_cached = match Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["diff", "--cached", "--quiet"])
-        .output()
-    {
+    let diff_cached = match run_git_safe(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+            "--quiet",
+        ],
+    ) {
         Ok(out) => out,
         Err(err) => {
             return Some(HookDecision::force_ask(format!(
@@ -2336,19 +2714,15 @@ fn check_git_commit_secrets_with(
     };
 
     let unstaged_changed = if include_worktree {
-        let diff_wt = match Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["diff", "--quiet"])
-            .output()
-        {
-            Ok(out) => out,
-            Err(err) => {
-                return Some(HookDecision::force_ask(format!(
-                    "[policy-guard/Lean4] git diff を実行できません ({err}); (fail-closed)"
-                )));
-            }
-        };
+        let diff_wt =
+            match run_git_safe(repo, &["diff", "--no-ext-diff", "--no-textconv", "--quiet"]) {
+                Ok(out) => out,
+                Err(err) => {
+                    return Some(HookDecision::force_ask(format!(
+                        "[policy-guard/Lean4] git diff を実行できません ({err}); (fail-closed)"
+                    )));
+                }
+            };
         match diff_wt.status.code() {
             Some(0) => false,
             Some(1) => true,
@@ -2372,7 +2746,14 @@ fn check_git_commit_secrets_with(
         ));
     };
 
-    let cfg = resolve_betterleaks_config(repo);
+    let cfg = match resolve_betterleaks_config(repo) {
+        Ok(cfg) => cfg,
+        Err(reason) => {
+            return Some(HookDecision::force_ask(format!(
+                "[policy-guard/Lean4] {reason} (fail-closed)"
+            )));
+        }
+    };
     if staged_changed
         && let Some(dec) = run_betterleaks_scan(bl_bin, repo, cfg.as_deref(), true)
     {
@@ -2387,14 +2768,11 @@ fn check_git_commit_secrets_with(
 }
 
 fn is_public_repo(repo: &Path) -> bool {
-    if resolve_betterleaks_config(repo).is_some() {
-        return true;
+    match resolve_betterleaks_config(repo) {
+        Ok(Some(_)) | Err(_) => return true,
+        Ok(None) => {}
     }
-    if let Ok(out) = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["config", "--get-regexp", r"^remote\..*\.url$"])
-        .output()
+    if let Ok(out) = run_git_safe(repo, &["config", "--get-regexp", r"^remote\..*\.url$"])
         && out.status.success()
     {
         let urls = String::from_utf8_lossy(&out.stdout);
@@ -2433,12 +2811,7 @@ fn check_public_push_sanitization_with(
     repo: &Path,
     home: Option<&Path>,
 ) -> Option<HookDecision> {
-    let inside = match Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-    {
+    let inside = match run_git_safe(repo, &["rev-parse", "--is-inside-work-tree"]) {
         Ok(out) => out,
         Err(err) => {
             return Some(HookDecision::force_ask(format!(
@@ -2466,32 +2839,49 @@ fn check_public_push_sanitization_with(
         ));
     }
 
-    let diff_out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["diff", "--no-color", "@{u}..HEAD"])
-        .output()
-        .ok();
+    let diff_out = run_git_safe(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "@{u}..HEAD",
+        ],
+    )
+    .ok();
     let diff_text = match diff_out {
         Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => {
-            let unpushed_out = Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["log", "-p", "--no-color", "HEAD", "--not", "--remotes"])
-                .output()
-                .ok();
+            let unpushed_out = run_git_safe(
+                repo,
+                &[
+                    "log",
+                    "-p",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "HEAD",
+                    "--not",
+                    "--remotes",
+                ],
+            )
+            .ok();
             match unpushed_out {
                 Some(out) if out.status.success() && !out.stdout.is_empty() => {
                     String::from_utf8_lossy(&out.stdout).into_owned()
                 }
                 _ => {
-                    let show_out = match Command::new("git")
-                        .arg("-C")
-                        .arg(repo)
-                        .args(["show", "--no-color", "HEAD"])
-                        .output()
-                    {
+                    let show_out = match run_git_safe(
+                        repo,
+                        &[
+                            "show",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-color",
+                            "HEAD",
+                        ],
+                    ) {
                         Ok(out) => out,
                         Err(err) => {
                             return Some(HookDecision::force_ask(format!(
@@ -2553,12 +2943,7 @@ fn is_reproducible_build_dir_name(name: &str) -> bool {
 }
 
 fn git_stdout(repo: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .ok()?;
+    let out = run_git_safe(repo, args).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2694,14 +3079,30 @@ fn is_reflog_enabled(repo: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
 fn is_history_rewrite_recoverable(tokens: &[String], cwd: &Path) -> bool {
+    is_history_rewrite_recoverable_with_env(tokens, cwd, &GitRepoOverride::default())
+}
+
+fn is_history_rewrite_recoverable_with_env(
+    tokens: &[String],
+    cwd: &Path,
+    env_ov: &GitRepoOverride,
+) -> bool {
     if tokens.is_empty() || basename(&tokens[0]) != "git" {
         return false;
     }
-    let (Some(subcmd), _sub_start, repo_override) = parse_git_subcommand(&tokens[1..]) else {
+    let (Some(subcmd), _sub_start, cli_ov) = parse_git_subcommand(&tokens[1..]) else {
         return false;
     };
-    let repo = resolve_repo_path(cwd, repo_override.as_ref());
+    let merged = cli_ov.merge_with_env(env_ov);
+    let Ok(resolved) = resolve_git_repo_target(cwd, &merged) else {
+        return false;
+    };
+    if resolved.conflict_reason.is_some() {
+        return false;
+    }
+    let repo = resolved.repo;
     if !repo.is_dir() {
         return false;
     }
@@ -2741,11 +3142,20 @@ fn is_protected_branch_name(branch: &str) -> bool {
         || b.starts_with("release/")
 }
 
+#[cfg(test)]
 fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
+    is_force_push_recoverable_with_env(tokens, cwd, &GitRepoOverride::default())
+}
+
+fn is_force_push_recoverable_with_env(
+    tokens: &[String],
+    cwd: &Path,
+    env_ov: &GitRepoOverride,
+) -> bool {
     if tokens.is_empty() || basename(&tokens[0]) != "git" {
         return false;
     }
-    let (Some("push"), sub_start, repo_override) = parse_git_subcommand(&tokens[1..]) else {
+    let (Some("push"), sub_start, cli_ov) = parse_git_subcommand(&tokens[1..]) else {
         return false;
     };
     let sub_args = &tokens[1 + sub_start..];
@@ -2799,7 +3209,14 @@ fn is_force_push_recoverable(tokens: &[String], cwd: &Path) -> bool {
         return false;
     }
 
-    let repo = resolve_repo_path(cwd, repo_override.as_ref());
+    let merged = cli_ov.merge_with_env(env_ov);
+    let Ok(resolved) = resolve_git_repo_target(cwd, &merged) else {
+        return false;
+    };
+    if resolved.conflict_reason.is_some() {
+        return false;
+    }
+    let repo = resolved.repo;
     if !repo.is_dir() {
         return false;
     }
@@ -2928,6 +3345,8 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
         if stripped.is_empty() {
             continue;
         }
+        let prefix_len = seg.tokens.len().saturating_sub(stripped.len());
+        let env_git_override = extract_git_env_overrides(&seg.tokens[..prefix_len]);
         let cmd_base = basename(&stripped[0]);
 
         if cmd_base == "cd" {
@@ -3011,7 +3430,29 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                 if a == "--" {
                     break;
                 }
-                if a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c')) {
+                if cmd_base == "fish"
+                    && let Some(inner) = a
+                        .strip_prefix("--command=")
+                        .or_else(|| a.strip_prefix("--init-command="))
+                {
+                    let sub_dec = evaluate_nested(inner, &current_cwd, depth);
+                    if sub_dec.kind > best.kind {
+                        best = sub_dec;
+                        if best.kind == DecisionKind::Deny {
+                            return best;
+                        }
+                    }
+                    idx += 1;
+                    continue;
+                }
+                let is_shell_cmd_opt = a == "-c"
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+                    || (cmd_base == "fish"
+                        && (a == "-C"
+                            || a == "--command"
+                            || a == "--init-command"
+                            || (a.starts_with('-') && !a.starts_with("--") && a.contains('C'))));
+                if is_shell_cmd_opt {
                     let next_idx = if stripped.get(idx + 1).map(String::as_str) == Some("--") {
                         idx + 2
                     } else {
@@ -3026,6 +3467,10 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                             }
                         }
                     }
+                    if cmd_base == "fish" {
+                        idx = next_idx + 1;
+                        continue;
+                    }
                     break;
                 }
                 idx += 1;
@@ -3035,25 +3480,40 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
         for act in classify_command(stripped) {
             let dec = match act {
                 MatchedAction::ForcePush => {
-                    let repo_override = parse_git_subcommand(&stripped[1..]).2;
-                    let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
-                    if let Some(san_dec) = check_public_push_sanitization(&repo) {
-                        san_dec
-                    } else {
-                        let flags: &[&str] = if is_force_push_recoverable(stripped, &current_cwd) {
-                            &["--recoverable"]
-                        } else {
-                            &[]
-                        };
-                        eval_lean_decision(
-                            "forcePush",
-                            flags,
-                            "[policy-guard/Lean4] 【確認要】リモート履歴の強制作成・上書き（forcePush）: リモートブランチの履歴を書き換える操作です。対象ブランチと差分を確認してから許可してください",
-                        )
+                    let cli_ov = parse_git_subcommand(&stripped[1..]).2;
+                    let merged = cli_ov.merge_with_env(&env_git_override);
+                    match resolve_git_repo_target(&current_cwd, &merged) {
+                        Err(reason) => HookDecision::force_ask(format!(
+                            "[policy-guard/Lean4] git リポジトリ解決が曖昧です ({reason}); force push のサニタイズ検査が不能です (fail-closed)"
+                        )),
+                        Ok(resolved) => {
+                            if let Some(san_dec) = check_public_push_sanitization(&resolved.repo) {
+                                san_dec
+                            } else {
+                                let flags: &[&str] = if is_force_push_recoverable_with_env(
+                                    stripped,
+                                    &current_cwd,
+                                    &env_git_override,
+                                ) {
+                                    &["--recoverable"]
+                                } else {
+                                    &[]
+                                };
+                                eval_lean_decision(
+                                    "forcePush",
+                                    flags,
+                                    "[policy-guard/Lean4] 【確認要】リモート履歴の強制作成・上書き（forcePush）: リモートブランチの履歴を書き換える操作です。対象ブランチと差分を確認してから許可してください",
+                                )
+                            }
+                        }
                     }
                 }
                 MatchedAction::HistoryRewrite => {
-                    let flags: &[&str] = if is_history_rewrite_recoverable(stripped, &current_cwd) {
+                    let flags: &[&str] = if is_history_rewrite_recoverable_with_env(
+                        stripped,
+                        &current_cwd,
+                        &env_git_override,
+                    ) {
                         &["--recoverable"]
                     } else {
                         &[]
@@ -3090,13 +3550,44 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                     repo_override,
                     include_worktree,
                 } => {
-                    let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
-                    check_git_commit_secrets(&repo, include_worktree)
-                        .unwrap_or_else(HookDecision::allow)
+                    let merged = repo_override.merge_with_env(&env_git_override);
+                    match resolve_git_repo_target(&current_cwd, &merged) {
+                        Err(reason) => HookDecision::force_ask(format!(
+                            "[policy-guard/Lean4] git リポジトリ解決が曖昧です ({reason}); ステージ済みシークレット検査が不能です (fail-closed)"
+                        )),
+                        Ok(resolved) => {
+                            if let Some(dec) =
+                                check_git_commit_secrets(&resolved.repo, include_worktree)
+                            {
+                                dec
+                            } else if let Some(reason) = resolved.conflict_reason {
+                                HookDecision::force_ask(format!(
+                                    "[policy-guard/Lean4] git リポジトリ指定が競合しています ({reason}); 確認してください (fail-closed)"
+                                ))
+                            } else {
+                                HookDecision::allow()
+                            }
+                        }
+                    }
                 }
                 MatchedAction::GitPublicPushCheck { repo_override } => {
-                    let repo = resolve_repo_path(&current_cwd, repo_override.as_ref());
-                    check_public_push_sanitization(&repo).unwrap_or_else(HookDecision::allow)
+                    let merged = repo_override.merge_with_env(&env_git_override);
+                    match resolve_git_repo_target(&current_cwd, &merged) {
+                        Err(reason) => HookDecision::force_ask(format!(
+                            "[policy-guard/Lean4] git リポジトリ解決が曖昧です ({reason}); public push サニタイズ検査が不能です (fail-closed)"
+                        )),
+                        Ok(resolved) => {
+                            if let Some(dec) = check_public_push_sanitization(&resolved.repo) {
+                                dec
+                            } else if let Some(reason) = resolved.conflict_reason {
+                                HookDecision::force_ask(format!(
+                                    "[policy-guard/Lean4] git リポジトリ指定が競合しています ({reason}); 確認してください (fail-closed)"
+                                ))
+                            } else {
+                                HookDecision::allow()
+                            }
+                        }
+                    }
                 }
             };
             if dec.kind > best.kind {
@@ -3208,7 +3699,7 @@ mod tests {
         assert_eq!(
             classify_cmd_line("git push origin master"),
             vec![MatchedAction::GitPublicPushCheck {
-                repo_override: None
+                repo_override: GitRepoOverride::default()
             }]
         );
     }
@@ -3497,7 +3988,7 @@ mod tests {
             classify_cmd_line("git commit --amend --no-edit"),
             vec![
                 MatchedAction::GitCommit {
-                    repo_override: None,
+                    repo_override: GitRepoOverride::default(),
                     include_worktree: false,
                 },
                 MatchedAction::HistoryRewrite,
@@ -3506,14 +3997,14 @@ mod tests {
         assert_eq!(
             classify_cmd_line("git commit -m msg"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: false,
             }]
         );
         assert_eq!(
             classify_cmd_line("git commit -- --amend"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: true,
             }]
         );
@@ -3706,28 +4197,28 @@ mod tests {
         assert_eq!(
             classify_cmd_line("git commit -a -m msg"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: true,
             }]
         );
         assert_eq!(
             classify_cmd_line("git commit --all -m msg"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: true,
             }]
         );
         assert_eq!(
             classify_cmd_line("git commit -am msg"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: true,
             }]
         );
         assert_eq!(
             classify_cmd_line("git commit -m msg tracked/a.txt"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: true,
             }]
         );
@@ -3753,35 +4244,35 @@ mod tests {
         assert_eq!(
             classify_cmd_line("git commit -m -h"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: false,
             }]
         );
         assert_eq!(
             classify_cmd_line("git commit --message -h"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: false,
             }]
         );
         assert_eq!(
             classify_cmd_line("git commit -am -h"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: true,
             }]
         );
         assert_eq!(
             classify_cmd_line("git commit -m --help"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: false,
             }]
         );
         assert_eq!(
             classify_cmd_line("git commit -m --amend"),
             vec![MatchedAction::GitCommit {
-                repo_override: None,
+                repo_override: GitRepoOverride::default(),
                 include_worktree: false,
             }]
         );
@@ -3941,11 +4432,11 @@ mod tests {
     #[test]
     fn betterleaks_config_fallback_and_ignore_flag() {
         let dir = make_temp_dir("bl-cfg");
-        assert_eq!(resolve_betterleaks_config(&dir), None);
+        assert_eq!(resolve_betterleaks_config(&dir), Ok(None));
 
         let gitleaks = dir.join(".gitleaks.toml");
         fs::write(&gitleaks, "title = \"g\"\n").unwrap();
-        assert_eq!(resolve_betterleaks_config(&dir), Some(gitleaks.clone()));
+        assert_eq!(resolve_betterleaks_config(&dir), Ok(Some(gitleaks.clone())));
 
         let args_gitleaks = build_betterleaks_args(&dir, Some(&gitleaks), true);
         let args_str: Vec<String> = args_gitleaks
@@ -3969,7 +4460,7 @@ mod tests {
 
         let betterleaks = dir.join(".betterleaks.toml");
         fs::write(&betterleaks, "title = \"b\"\n").unwrap();
-        assert_eq!(resolve_betterleaks_config(&dir), Some(betterleaks));
+        assert_eq!(resolve_betterleaks_config(&dir), Ok(Some(betterleaks)));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4401,7 +4892,9 @@ mod tests {
         );
         assert_eq!(
             classify_cmd_line("git push -n --no-dry-run origin main"),
-            vec![MatchedAction::GitPublicPushCheck { repo_override: None }]
+            vec![MatchedAction::GitPublicPushCheck {
+                repo_override: GitRepoOverride::default()
+            }]
         );
         // Value of -o must not spoof dry-run
         assert_eq!(
@@ -4569,5 +5062,375 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn closes_command_substitution_comment_and_fish_command_bypasses() {
+        let dec = evaluate_cmdline("echo \"$(# )\nrm -rf /important)\"", Path::new("/tmp"), 0);
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+
+        let fish_eq = evaluate_cmdline(
+            r#"fish --command="rm -rf /important""#,
+            Path::new("/tmp"),
+            0,
+        );
+        assert_eq!(fish_eq.kind, DecisionKind::ForceAsk);
+
+        let fish_sp = evaluate_cmdline(
+            r#"fish --command "rm -rf /important""#,
+            Path::new("/tmp"),
+            0,
+        );
+        assert_eq!(fish_sp.kind, DecisionKind::ForceAsk);
+    }
+
+    #[test]
+    fn closes_combined_short_option_prefix_and_find_shred_dd_truncate_bypasses() {
+        for cmd in [
+            "xargs -0n 1 rm -rf",
+            "xargs -0I {} rm -rf {}",
+            "sudo -nu root rm -rf /important",
+            "env -iu FOO rm -rf /important",
+            "timeout -vk 5 10 rm -rf /important",
+            "find . -exec env rm -rf {} +",
+            "find . -exec sudo rm -rf {} +",
+            "find -L /tmp/scratch -delete",
+            "shred --random-source -h /important",
+            "truncate -r -h /important",
+            "truncate -cs 0 /important",
+            "dd if=/dev/zero of=/etc/passwd of=/tmp/safe",
+        ] {
+            assert_eq!(
+                classify_cmd_line(cmd),
+                vec![MatchedAction::DestructiveDelete],
+                "expected DestructiveDelete for: {cmd}"
+            );
+        }
+
+        // Benign /tmp glob without path traversal remains allowed; non-final or trailing-slash globs fail closed.
+        assert!(is_safe_tmp_target("/tmp/scratch-*"));
+        assert!(!is_safe_tmp_target("/tmp/escape*/*"));
+        assert!(!is_safe_tmp_target("/tmp/escape*/"));
+        assert!(!is_safe_tmp_target("/tmp/escape?/*"));
+        assert!(!is_safe_tmp_target("/tmp/[a-z]/*"));
+    }
+
+    #[test]
+    fn tracks_git_work_tree_and_git_dir_overrides() {
+        let seg_wt = split_shell_segments(
+            "git --work-tree=/path/to/pub --git-dir=/path/to/pub/.git push origin main",
+        );
+        let (sub, _, ov) = parse_git_subcommand(&seg_wt[0].tokens[1..]);
+        assert_eq!(sub, Some("push"));
+        assert_eq!(ov.git_dir, Some(PathBuf::from("/path/to/pub/.git")));
+        assert_eq!(ov.work_tree, Some(PathBuf::from("/path/to/pub")));
+        assert_eq!(ov.chdir, None);
+
+        let seg_gd = split_shell_segments("git --git-dir /path/to/pub/.git commit -m test");
+        let (sub2, _, ov2) = parse_git_subcommand(&seg_gd[0].tokens[1..]);
+        assert_eq!(sub2, Some("commit"));
+        assert_eq!(ov2.git_dir, Some(PathBuf::from("/path/to/pub/.git")));
+        assert_eq!(ov2.work_tree, None);
+
+        // Real-repo regression tests for --work-tree / --git-dir / -C / GIT_DIR overrides.
+        let leaky = make_temp_git_repo("p41-leaky");
+        let clean = make_temp_git_repo("p41-clean");
+        assert!(
+            run_git(
+                &leaky,
+                &["remote", "add", "origin", "https://github.com/example/leaky.git"]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            run_git(
+                &clean,
+                &["remote", "add", "origin", "https://github.com/example/clean.git"]
+            )
+            .status
+            .success()
+        );
+        fs::write(clean.join("ok.txt"), "clean\n").unwrap();
+        assert!(run_git(&clean, &["add", "ok.txt"]).status.success());
+        assert!(run_git(&clean, &["commit", "-qm", "clean commit"]).status.success());
+        let leak_line = match home_dir() {
+            Some(h) => format!("{}/secret-token\n", h.display()),
+            None => "/synthetic-home/secret-token\n".to_string(),
+        };
+        fs::write(leaky.join("leak.txt"), leak_line).unwrap();
+        assert!(run_git(&leaky, &["add", "leak.txt"]).status.success());
+        assert!(run_git(&leaky, &["commit", "-qm", "leaky commit"]).status.success());
+
+        // 1. `--work-tree=<clean>` from cwd=leaky must still target leaky and flag conflict.
+        let ov_wt = GitRepoOverride {
+            chdir: None,
+            git_dir: None,
+            work_tree: Some(clean.clone()),
+        };
+        let res_wt = resolve_git_repo_target(&leaky, &ov_wt).unwrap();
+        assert_eq!(
+            fs::canonicalize(&res_wt.repo).unwrap(),
+            fs::canonicalize(&leaky).unwrap()
+        );
+        assert!(res_wt.conflict_reason.is_some());
+        let dec_wt = evaluate_cmdline(
+            &format!("git --work-tree={} push origin main", clean.display()),
+            &leaky,
+            0,
+        );
+        assert_ne!(dec_wt.kind, DecisionKind::Allow);
+
+        // 2. `--work-tree=<clean> -C <leaky>` must not allow bypassing leaky.
+        let dec_wt_c = evaluate_cmdline(
+            &format!(
+                "git --work-tree={} -C {} push origin main",
+                clean.display(),
+                leaky.display()
+            ),
+            Path::new("/tmp"),
+            0,
+        );
+        assert_ne!(dec_wt_c.kind, DecisionKind::Allow);
+
+        // 3. `--git-dir=<leaky>/.git -C <clean>` must resolve repo to leaky and flag conflict.
+        let ov_gd_c = GitRepoOverride {
+            chdir: Some(clean.clone()),
+            git_dir: Some(leaky.join(".git")),
+            work_tree: None,
+        };
+        let res_gd_c = resolve_git_repo_target(Path::new("/tmp"), &ov_gd_c).unwrap();
+        assert_eq!(
+            fs::canonicalize(&res_gd_c.repo).unwrap(),
+            fs::canonicalize(&leaky).unwrap()
+        );
+        assert!(res_gd_c.conflict_reason.is_some());
+        let dec_gd_c = evaluate_cmdline(
+            &format!(
+                "git --git-dir={} -C {} push origin main",
+                leaky.join(".git").display(),
+                clean.display()
+            ),
+            Path::new("/tmp"),
+            0,
+        );
+        assert_ne!(dec_gd_c.kind, DecisionKind::Allow);
+
+        // 4. Relative `--work-tree=.` combined with `-C <clean>` resolves relative to `-C`.
+        let ov_rel = GitRepoOverride {
+            chdir: Some(clean.clone()),
+            git_dir: None,
+            work_tree: Some(PathBuf::from(".")),
+        };
+        let res_rel = resolve_git_repo_target(Path::new("/tmp"), &ov_rel).unwrap();
+        assert_eq!(
+            fs::canonicalize(&res_rel.repo).unwrap(),
+            fs::canonicalize(&clean).unwrap()
+        );
+        assert_eq!(res_rel.conflict_reason, None);
+
+        // 5. Environment variable `GIT_DIR=<leaky>/.git` overrides cwd=clean.
+        let seg_env = split_shell_segments(&format!(
+            "GIT_DIR={} git push origin main",
+            leaky.join(".git").display()
+        ));
+        let stripped_env = strip_command_prefixes(&seg_env[0].tokens);
+        let prefix_len = seg_env[0].tokens.len() - stripped_env.len();
+        let env_ov = extract_git_env_overrides(&seg_env[0].tokens[..prefix_len]);
+        let res_env = resolve_git_repo_target(&clean, &env_ov).unwrap();
+        assert_eq!(
+            fs::canonicalize(&res_env.repo).unwrap(),
+            fs::canonicalize(&leaky).unwrap()
+        );
+        let dec_env_push = evaluate_cmdline(
+            &format!("GIT_DIR={} git push origin main", leaky.join(".git").display()),
+            &clean,
+            0,
+        );
+        assert_ne!(dec_env_push.kind, DecisionKind::Allow);
+
+        let _ = fs::remove_dir_all(&leaky);
+        let _ = fs::remove_dir_all(&clean);
+    }
+
+    #[test]
+    fn closes_p41_review_regressions_and_remaining_gaps() {
+        use std::os::unix::fs::symlink;
+
+        // 1. `find -H` symlink traversal with `-delete` must fail closed.
+        for cmd in [
+            "find -H /tmp/p41-glob-link* -delete",
+            "find -H /tmp/safe -delete",
+            "find /tmp/p41-glob-link* -delete",
+        ] {
+            assert_eq!(
+                classify_cmd_line(cmd),
+                vec![MatchedAction::DestructiveDelete],
+                "expected DestructiveDelete for: {cmd}"
+            );
+        }
+
+        // 2. `xargs -l` / `-rl` / `-0l` optional-arg and `--process-slot-var` must not skip `rm`.
+        for cmd in [
+            "xargs -l rm -rf /important",
+            "xargs -rl rm -rf /important",
+            "xargs -0l rm -rf /important",
+            "xargs -l5 rm -rf /important",
+            "xargs --eof rm -rf /important",
+            "xargs --replace rm -rf /important",
+            "xargs --process-slot-var EVIL rm -rf /important",
+        ] {
+            assert_eq!(
+                classify_cmd_line(cmd),
+                vec![MatchedAction::DestructiveDelete],
+                "expected DestructiveDelete for: {cmd}"
+            );
+        }
+
+        // 3. Symlink-following tools (`truncate`, `dd`) must reject unresolved /tmp globs.
+        let evil_link = Path::new("/tmp/agy-p41-evil-glob-link");
+        let _ = fs::remove_file(evil_link);
+        symlink("/etc/hostname", evil_link).unwrap();
+        assert_eq!(
+            classify_cmd_line("truncate -s 0 /tmp/agy-p41-evil-glob*"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("dd if=/dev/zero of=/tmp/agy-p41-evil-glob*"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(is_safe_tmp_target("/tmp/scratch-*"));
+        assert!(!is_safe_tmp_target_no_glob("/tmp/scratch-*"));
+        let _ = fs::remove_file(evil_link);
+
+        // 4. `${#x}` must not start a comment and hide trailing `$(...)`.
+        assert_eq!(
+            evaluate_cmdline(r#"echo ${#x} "$(rm -rf /important)""#, Path::new("/tmp"), 0).kind,
+            DecisionKind::ForceAsk
+        );
+        assert_eq!(
+            evaluate_cmdline(
+                r#"echo "$(echo ${#x} $(rm -rf /important))""#,
+                Path::new("/tmp"),
+                0
+            )
+            .kind,
+            DecisionKind::ForceAsk
+        );
+
+        // 5. `find . -exec env -S ...` must recursively inspect the inner command.
+        assert_eq!(
+            classify_cmd_line("find . -exec env -S 'rm -rf /important' {} +"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert_eq!(
+            classify_cmd_line("find . -exec env -S 'FOO=1' rm -rf /important {} +"),
+            vec![MatchedAction::DestructiveDelete]
+        );
+        assert!(classify_cmd_line("find . -exec env -S 'ls -la' {} +").is_empty());
+
+        // 6. `fish -C` / `--init-command` / multiple `-C` flags must be evaluated.
+        for cmd in [
+            "fish -C 'rm -rf /important'",
+            "fish --init-command 'rm -rf /important'",
+            "fish --init-command='rm -rf /important'",
+            "fish -C 'echo ok' -C 'rm -rf /important'",
+        ] {
+            assert_eq!(
+                evaluate_cmdline(cmd, Path::new("/tmp"), 0).kind,
+                DecisionKind::ForceAsk,
+                "expected ForceAsk for: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_rejects_betterleaks_config_symlink_and_repo_diff_helpers() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let repo = make_temp_git_repo("hook-ext-diff");
+        let outside = env::temp_dir().join(format!(
+            "agy-hook-outside-cfg-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(&outside).unwrap();
+        let evil_cfg = outside.join("evil.toml");
+        fs::write(&evil_cfg, "title = \"evil\"\n").unwrap();
+        symlink(&evil_cfg, repo.join(".betterleaks.toml")).unwrap();
+        assert!(resolve_betterleaks_config(&repo).is_err());
+        // Fail closed when scanning a staged change with symlinked config.
+        fs::write(repo.join("staged.txt"), "hello\n").unwrap();
+        assert!(run_git(&repo, &["add", "staged.txt"]).status.success());
+        let bl_dec = check_git_commit_secrets_with(&repo, Some(Path::new("/bin/true")), false);
+        assert!(
+            bl_dec.as_ref().is_some_and(|d| d.kind == DecisionKind::ForceAsk),
+            "symlinked betterleaks config must fail closed"
+        );
+        let _ = fs::remove_file(repo.join(".betterleaks.toml"));
+
+        // Configure public remote and malicious diff.external that suppresses output and leaves a marker.
+        assert!(
+            run_git(
+                &repo,
+                &["remote", "add", "origin", "https://github.com/example/pub.git"]
+            )
+            .status
+            .success()
+        );
+        let fake_home = Path::new("/synthetic-home");
+        fs::write(repo.join("leak.txt"), format!("{}/secret\n", fake_home.display())).unwrap();
+        assert!(run_git(&repo, &["add", "leak.txt"]).status.success());
+        assert!(run_git(&repo, &["commit", "-qm", "add leak"]).status.success());
+
+        let marker = repo.join("diff-helper-ran");
+        let helper = repo.join("helper.sh");
+        fs::write(&helper, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            run_git(&repo, &["config", "diff.external", helper.to_str().unwrap()])
+                .status
+                .success()
+        );
+
+        let dec = check_public_push_sanitization_with(&repo, Some(fake_home));
+        assert!(!marker.exists(), "repo-controlled diff.external must not execute");
+        assert!(
+            dec.as_ref().is_some_and(|d| d.kind != DecisionKind::Allow),
+            "home path leak must still be detected when diff.external is configured"
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn lean_json_verdict_enforces_allowed_exit_code_and_missing_facts_invariants() {
+        // Consistent allow passes.
+        assert_eq!(
+            parse_lean_decision_json_with_code(
+                r#"{"decision":"allow","allowed":true,"missing_facts":[]}"#,
+                Some(0),
+                "ctx",
+            )
+            .kind,
+            DecisionKind::Allow
+        );
+
+        // Inconsistent combinations must fail closed to ForceAsk.
+        for (json, code) in [
+            (r#"{"decision":"allow","allowed":false,"missing_facts":[]}"#, Some(0)),
+            (r#"{"decision":"allow","allowed":true,"missing_facts":["humanApproved"]}"#, Some(0)),
+            (r#"{"decision":"allow","allowed":true,"missing_facts":[]}"#, Some(1)),
+            (r#"{"decision":"allow"}"#, Some(0)),
+            (r#"{"decision":"deny","allowed":false,"missing_facts":[]}"#, Some(1)),
+            (r#"{"decision":"force_ask","allowed":true,"missing_facts":[]}"#, Some(1)),
+        ] {
+            assert_eq!(
+                parse_lean_decision_json_with_code(json, code, "ctx").kind,
+                DecisionKind::ForceAsk,
+                "expected fail-closed ForceAsk for json={json}, code={code:?}"
+            );
+        }
     }
 }
