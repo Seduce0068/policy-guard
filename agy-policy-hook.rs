@@ -2150,6 +2150,9 @@ fn is_dangerous_find_exec(exec_tokens: &[String], depth: u8) -> bool {
     if depth >= 4 {
         return true;
     }
+    if check_tokens_unicode_smuggling(exec_tokens).is_some() {
+        return true;
+    }
     let stripped = strip_command_prefixes(exec_tokens);
     let Some(cmd) = stripped.first() else {
         return false;
@@ -3326,20 +3329,34 @@ fn evaluate_nested(inner: &str, cwd: &Path, depth: u8) -> HookDecision {
     }
 }
 
-/// Returns true for Unicode bidirectional override/isolate control characters
-/// used in Trojan Source / visual-reordering attacks (cf. garak badchars).
+/// Returns true for Unicode bidirectional marks/override/isolate control
+/// characters used in Trojan Source / visual-reordering attacks
+/// (cf. https://github.com/NVIDIA/garak v0.18.0 badchars).
 fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
-/// Returns true for zero-width and invisible formatting characters commonly
-/// inserted to evade command/flag classification (cf. garak badchars).
+/// Returns true for zero-width, invisible formatting, and Unicode Tag
+/// characters commonly inserted to evade command/flag classification
+/// (cf. https://github.com/NVIDIA/garak v0.18.0 smuggling.py / badchars.py).
 fn is_invisible_smuggling_char(c: char) -> bool {
-    matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}')
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 /// Returns true for common Latin lookalike homoglyphs (Cyrillic / Ukrainian /
-/// Turkish dotless i, matching garak's `DEFAULT_HOMOGLYPH_MAP`).
+/// Turkish dotless i, matching NVIDIA/garak v0.18.0 `DEFAULT_HOMOGLYPH_MAP`).
 fn is_latin_homoglyph(c: char) -> bool {
     matches!(
         c,
@@ -3367,15 +3384,63 @@ fn is_latin_homoglyph(c: char) -> bool {
     )
 }
 
-fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecision {
-    let bidi_count = cmd_line.chars().filter(|&c| is_bidi_control(c)).count();
+/// Shared Unicode smuggling / Bidi / homoglyph check over decoded segment
+/// tokens (covering wrapper prefixes, stripped command name, and option names
+/// before `=` so emoji ZWJ inside `--message=👨‍👩‍👧` is not falsely flagged).
+fn check_tokens_unicode_smuggling(tokens: &[String]) -> Option<HookDecision> {
+    let bidi_count: usize = tokens
+        .iter()
+        .map(|t| t.chars().filter(|&c| is_bidi_control(c)).count())
+        .sum();
     if bidi_count > 0 {
-        return HookDecision::force_ask(format!(
-            "コマンド文字列に Unicode Bidi 制御文字が {bidi_count} 件含まれています（視覚的並び替え回避リスク）"
-        ));
+        return Some(HookDecision::force_ask(format!(
+            "[policy-guard/Lean4] 【確認要】コマンドトークン（デコード後）に Unicode Bidi 制御文字が {bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
+        )));
     }
 
+    let stripped = strip_command_prefixes(tokens);
+    if let Some(cmd_tok) = stripped.first() {
+        let cmd_base = basename(cmd_tok);
+        if cmd_base.chars().any(is_invisible_smuggling_char)
+            || cmd_base.chars().any(is_latin_homoglyph)
+        {
+            return Some(HookDecision::force_ask(
+                "[policy-guard/Lean4] 【確認要】コマンド名に不可視文字または同形異字（ホモグリフ）が含まれています（分類回避リスク / fail-closed）",
+            ));
+        }
+    }
+
+    let prefix_len = tokens.len().saturating_sub(stripped.len());
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx < prefix_len {
+            let check_part = tok.split('=').next().unwrap_or(tok.as_str());
+            if check_part.chars().any(is_invisible_smuggling_char)
+                || check_part.chars().any(is_latin_homoglyph)
+            {
+                return Some(HookDecision::force_ask(
+                    "[policy-guard/Lean4] 【確認要】ラッパーまたはプレフィックスフラグに不可視文字/ホモグリフが含まれています（分類回避リスク / fail-closed）",
+                ));
+            }
+        } else if tok.starts_with('-') {
+            let flag_name = tok.split('=').next().unwrap_or(tok.as_str());
+            if flag_name.chars().any(is_invisible_smuggling_char) {
+                return Some(HookDecision::force_ask(
+                    "[policy-guard/Lean4] 【確認要】コマンドフラグ名に不可視文字が含まれています（分類回避リスク / fail-closed）",
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecision {
     let mut best = HookDecision::allow();
+    let raw_bidi_count = cmd_line.chars().filter(|&c| is_bidi_control(c)).count();
+    if raw_bidi_count > 0 {
+        best = HookDecision::force_ask(format!(
+            "[policy-guard/Lean4] 【確認要】コマンド文字列に Unicode Bidi 制御文字が {raw_bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
+        ));
+    }
     let mut current_cwd = initial_cwd.to_path_buf();
 
     for sub_cmd in extract_command_substitutions(cmd_line) {
@@ -3389,6 +3454,11 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
     }
 
     for seg in split_shell_segments(cmd_line) {
+        if let Some(u_dec) = check_tokens_unicode_smuggling(&seg.tokens) {
+            if u_dec.kind > best.kind {
+                best = u_dec;
+            }
+        }
         let stripped = strip_command_prefixes(&seg.tokens);
         if stripped.is_empty() {
             continue;
@@ -3396,22 +3466,6 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
         let prefix_len = seg.tokens.len().saturating_sub(stripped.len());
         let env_git_override = extract_git_env_overrides(&seg.tokens[..prefix_len]);
         let cmd_base = basename(&stripped[0]);
-
-        if cmd_base.chars().any(is_invisible_smuggling_char)
-            || cmd_base.chars().any(is_latin_homoglyph)
-        {
-            return HookDecision::force_ask(
-                "コマンド名に不可視文字または同形異字（ホモグリフ）が含まれています（分類回避リスク）",
-            );
-        }
-        if stripped[1..]
-            .iter()
-            .any(|tok| tok.starts_with('-') && tok.chars().any(is_invisible_smuggling_char))
-        {
-            return HookDecision::force_ask(
-                "コマンドフラグに不可視文字が含まれています（分類回避リスク）",
-            );
-        }
 
         if cmd_base == "cd" {
             let mut cd_idx = 1;
@@ -5537,5 +5591,45 @@ mod tests {
             evaluate_cmdline("ech\u{043e} hi", cwd, 0).kind,
             DecisionKind::ForceAsk
         );
+    }
+
+    #[test]
+    fn unicode_ansi_c_bidi_and_wrapper_and_find_exec_force_ask() {
+        let cwd = Path::new("/tmp");
+        // Decoded ANSI-C quote Bidi control must be caught.
+        let dec = evaluate_cmdline(r"echo $'\u202e'", cwd, 0);
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("Bidi"));
+        // Wrapper prefix flag with invisible smuggling char must be caught.
+        assert_eq!(
+            evaluate_cmdline("sudo --\u{200b}user root git status", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        // find -exec homoglyph must not slip through.
+        assert_eq!(
+            evaluate_cmdline("find . -exec g\u{0456}t status {} ';'", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        // Emoji ZWJ inside a flag value must NOT falsely trigger force_ask.
+        assert_eq!(
+            evaluate_cmdline("echo --message=👨\u{200d}👩\u{200d}👧", cwd, 0).kind,
+            DecisionKind::Allow
+        );
+        // Extra Unicode smuggling ranges (Tag, Soft Hyphen, LRM).
+        assert!(is_invisible_smuggling_char('\u{e0041}'));
+        assert!(is_invisible_smuggling_char('\u{00ad}'));
+        assert!(is_bidi_control('\u{200e}'));
+    }
+
+    #[test]
+    fn unicode_force_ask_never_downgrades_deny() {
+        let cwd = Path::new("/tmp");
+        // Bidi/invisible smuggling must never downgrade a higher-severity decision
+        // (and when the underlying command is ForceAsk, it stays ForceAsk).
+        let base_dec = evaluate_cmdline("rm -rf /", cwd, 0);
+        let with_bidi = evaluate_cmdline("rm -rf / # \u{202e}", cwd, 0);
+        assert!(with_bidi.kind >= base_dec.kind);
+        assert_eq!(with_bidi.kind, base_dec.kind);
+        assert!(check_tokens_unicode_smuggling(&[String::from("g\u{200b}it")]).is_some());
     }
 }
