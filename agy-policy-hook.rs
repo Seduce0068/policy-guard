@@ -340,28 +340,32 @@ struct Segment {
 }
 
 fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
-    let mut out = String::new();
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let push_char = |buf: &mut Vec<u8>, ch: char| {
+        let mut tmp = [0u8; 4];
+        buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+    };
     let mut i = start;
     while i < chars.len() {
         let c = chars[i];
         if c == '\'' {
-            return (out, i + 1);
+            return (String::from_utf8_lossy(&out_bytes).into_owned(), i + 1);
         }
         if c == '\\' && i + 1 < chars.len() {
             let esc = chars[i + 1];
             i += 2;
             match esc {
-                '\'' => out.push('\''),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'a' => out.push('\x07'),
-                'b' => out.push('\x08'),
-                'e' | 'E' => out.push('\x1b'),
-                'f' => out.push('\x0c'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'v' => out.push('\x0b'),
+                '\'' => out_bytes.push(b'\''),
+                '"' => out_bytes.push(b'"'),
+                '\\' => out_bytes.push(b'\\'),
+                'a' => out_bytes.push(0x07),
+                'b' => out_bytes.push(0x08),
+                'e' | 'E' => out_bytes.push(0x1b),
+                'f' => out_bytes.push(0x0c),
+                'n' => out_bytes.push(b'\n'),
+                'r' => out_bytes.push(b'\r'),
+                't' => out_bytes.push(b'\t'),
+                'v' => out_bytes.push(0x0b),
                 'x' => {
                     let mut hex = String::new();
                     while i < chars.len() && hex.len() < 2 && chars[i].is_ascii_hexdigit() {
@@ -369,7 +373,7 @@ fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
                         i += 1;
                     }
                     if let Ok(val) = u8::from_str_radix(&hex, 16) {
-                        out.push(val as char);
+                        out_bytes.push(val);
                     }
                 }
                 'u' | 'U' => {
@@ -382,7 +386,7 @@ fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
                     if let Ok(val) = u32::from_str_radix(&hex, 16)
                         && let Some(ch) = char::from_u32(val)
                     {
-                        out.push(ch);
+                        push_char(&mut out_bytes, ch);
                     }
                 }
                 '0'..='7' => {
@@ -393,20 +397,20 @@ fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
                         i += 1;
                     }
                     if let Ok(val) = u8::from_str_radix(&oct, 8) {
-                        out.push(val as char);
+                        out_bytes.push(val);
                     }
                 }
                 other => {
-                    out.push('\\');
-                    out.push(other);
+                    out_bytes.push(b'\\');
+                    push_char(&mut out_bytes, other);
                 }
             }
             continue;
         }
-        out.push(c);
+        push_char(&mut out_bytes, c);
         i += 1;
     }
-    (out, i)
+    (String::from_utf8_lossy(&out_bytes).into_owned(), i)
 }
 
 fn split_shell_segments(cmd: &str) -> Vec<Segment> {
@@ -3384,49 +3388,83 @@ fn is_latin_homoglyph(c: char) -> bool {
     )
 }
 
+fn format_codepoint(ch: char) -> String {
+    format!("U+{:04X}", ch as u32)
+}
+
+fn first_matching_codepoint(s: &str, pred: impl Fn(char) -> bool) -> Option<String> {
+    s.chars().find(|&c| pred(c)).map(format_codepoint)
+}
+
+/// Extract the option name slice for Unicode inspection:
+/// - `--long=value` -> `--long`
+/// - `-mvalue` (short option with attached value) -> `-m` (or `-<first char>`)
+/// so emoji ZWJ inside `--message=👨‍👩‍👧` or `-m👨‍👩‍👧` is not falsely flagged.
+fn option_name_slice(tok: &str) -> &str {
+    if tok.starts_with("--") {
+        tok.split('=').next().unwrap_or(tok)
+    } else if let Some(rest) = tok.strip_prefix('-') {
+        if let Some(ch) = rest.chars().next() {
+            &tok[..1 + ch.len_utf8()]
+        } else {
+            tok
+        }
+    } else {
+        tok.split('=').next().unwrap_or(tok)
+    }
+}
+
 /// Shared Unicode smuggling / Bidi / homoglyph check over decoded segment
-/// tokens (covering wrapper prefixes, stripped command name, and option names
-/// before `=` so emoji ZWJ inside `--message=👨‍👩‍👧` is not falsely flagged).
+/// tokens (covering wrapper prefixes, stripped command name, and option names).
 fn check_tokens_unicode_smuggling(tokens: &[String]) -> Option<HookDecision> {
     let bidi_count: usize = tokens
         .iter()
         .map(|t| t.chars().filter(|&c| is_bidi_control(c)).count())
         .sum();
     if bidi_count > 0 {
+        let first_cp = tokens
+            .iter()
+            .find_map(|t| first_matching_codepoint(t, is_bidi_control))
+            .unwrap_or_default();
         return Some(HookDecision::force_ask(format!(
-            "[policy-guard/Lean4] 【確認要】コマンドトークン（デコード後）に Unicode Bidi 制御文字が {bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
+            "[policy-guard/Lean4] 【確認要】コマンドトークン（デコード後）に Unicode Bidi 制御文字（{first_cp}）が {bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
         )));
     }
 
     let stripped = strip_command_prefixes(tokens);
     if let Some(cmd_tok) = stripped.first() {
         let cmd_base = basename(cmd_tok);
-        if cmd_base.chars().any(is_invisible_smuggling_char)
-            || cmd_base.chars().any(is_latin_homoglyph)
-        {
-            return Some(HookDecision::force_ask(
-                "[policy-guard/Lean4] 【確認要】コマンド名に不可視文字または同形異字（ホモグリフ）が含まれています（分類回避リスク / fail-closed）",
-            ));
+        if let Some(cp) = first_matching_codepoint(
+            cmd_base,
+            |c| is_invisible_smuggling_char(c) || is_latin_homoglyph(c),
+        ) {
+            return Some(HookDecision::force_ask(format!(
+                "[policy-guard/Lean4] 【確認要】コマンド名に不可視文字または同形異字（ホモグリフ: {cp}）が含まれています（分類回避リスク / fail-closed）"
+            )));
         }
     }
 
     let prefix_len = tokens.len().saturating_sub(stripped.len());
     for (idx, tok) in tokens.iter().enumerate() {
         if idx < prefix_len {
-            let check_part = tok.split('=').next().unwrap_or(tok.as_str());
-            if check_part.chars().any(is_invisible_smuggling_char)
-                || check_part.chars().any(is_latin_homoglyph)
-            {
-                return Some(HookDecision::force_ask(
-                    "[policy-guard/Lean4] 【確認要】ラッパーまたはプレフィックスフラグに不可視文字/ホモグリフが含まれています（分類回避リスク / fail-closed）",
-                ));
+            let check_part = option_name_slice(tok);
+            if let Some(cp) = first_matching_codepoint(
+                check_part,
+                |c| is_invisible_smuggling_char(c) || is_latin_homoglyph(c),
+            ) {
+                return Some(HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] 【確認要】ラッパーまたはプレフィックスフラグに不可視文字/ホモグリフ（{cp}）が含まれています（分類回避リスク / fail-closed）"
+                )));
             }
         } else if tok.starts_with('-') {
-            let flag_name = tok.split('=').next().unwrap_or(tok.as_str());
-            if flag_name.chars().any(is_invisible_smuggling_char) {
-                return Some(HookDecision::force_ask(
-                    "[policy-guard/Lean4] 【確認要】コマンドフラグ名に不可視文字が含まれています（分類回避リスク / fail-closed）",
-                ));
+            let flag_name = option_name_slice(tok);
+            if let Some(cp) = first_matching_codepoint(
+                flag_name,
+                |c| is_invisible_smuggling_char(c) || is_latin_homoglyph(c),
+            ) {
+                return Some(HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] 【確認要】コマンドフラグ名に不可視文字または同形異字（ホモグリフ: {cp}）が含まれています（分類回避リスク / fail-closed）"
+                )));
             }
         }
     }
@@ -3437,8 +3475,9 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
     let mut best = HookDecision::allow();
     let raw_bidi_count = cmd_line.chars().filter(|&c| is_bidi_control(c)).count();
     if raw_bidi_count > 0 {
+        let first_cp = first_matching_codepoint(cmd_line, is_bidi_control).unwrap_or_default();
         best = HookDecision::force_ask(format!(
-            "[policy-guard/Lean4] 【確認要】コマンド文字列に Unicode Bidi 制御文字が {raw_bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
+            "[policy-guard/Lean4] 【確認要】コマンド文字列に Unicode Bidi 制御文字（{first_cp}）が {raw_bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
         ));
     }
     let mut current_cwd = initial_cwd.to_path_buf();
@@ -5596,25 +5635,48 @@ mod tests {
     #[test]
     fn unicode_ansi_c_bidi_and_wrapper_and_find_exec_force_ask() {
         let cwd = Path::new("/tmp");
-        // Decoded ANSI-C quote Bidi control must be caught.
+        // Decoded ANSI-C quote Bidi control (\u, \x UTF-8 bytes, \NNN octal bytes).
         let dec = evaluate_cmdline(r"echo $'\u202e'", cwd, 0);
         assert_eq!(dec.kind, DecisionKind::ForceAsk);
-        assert!(dec.reason.contains("Bidi"));
+        assert!(dec.reason.contains("Bidi") && dec.reason.contains("U+202E"));
+        let dec_hex = evaluate_cmdline(r"echo $'\xe2\x80\xae'", cwd, 0);
+        assert_eq!(dec_hex.kind, DecisionKind::ForceAsk);
+        assert!(dec_hex.reason.contains("Bidi") && dec_hex.reason.contains("U+202E"));
+        let dec_oct = evaluate_cmdline(r"echo $'\342\200\256'", cwd, 0);
+        assert_eq!(dec_oct.kind, DecisionKind::ForceAsk);
+        assert!(dec_oct.reason.contains("Bidi") && dec_oct.reason.contains("U+202E"));
+        let dec_nested = evaluate_cmdline(r#"sh -c "echo $'\xe2\x80\xae'""#, cwd, 0);
+        assert_eq!(dec_nested.kind, DecisionKind::ForceAsk);
+        assert!(dec_nested.reason.contains("U+202E"));
+
         // Wrapper prefix flag with invisible smuggling char must be caught.
-        assert_eq!(
-            evaluate_cmdline("sudo --\u{200b}user root git status", cwd, 0).kind,
-            DecisionKind::ForceAsk
-        );
-        // find -exec homoglyph must not slip through.
-        assert_eq!(
-            evaluate_cmdline("find . -exec g\u{0456}t status {} ';'", cwd, 0).kind,
-            DecisionKind::ForceAsk
-        );
-        // Emoji ZWJ inside a flag value must NOT falsely trigger force_ask.
+        let dec_wrap = evaluate_cmdline("sudo --\u{200b}user root git status", cwd, 0);
+        assert_eq!(dec_wrap.kind, DecisionKind::ForceAsk);
+        assert!(dec_wrap.reason.contains("U+200B"));
+
+        // Normal long flag with Cyrillic homoglyph ('о' U+043E) must be caught.
+        let dec_flag_h = evaluate_cmdline("git push --f\u{043e}re origin main", cwd, 0);
+        assert_eq!(dec_flag_h.kind, DecisionKind::ForceAsk);
+        assert!(dec_flag_h.reason.contains("U+043E"));
+
+        // find -exec homoglyph must not slip through (caught by is_dangerous_find_exec).
+        let dec_find = evaluate_cmdline("find . -exec g\u{0456}t status {} ';'", cwd, 0);
+        assert_eq!(dec_find.kind, DecisionKind::ForceAsk);
+
+        // Emoji ZWJ inside long or short option values must NOT falsely trigger force_ask.
         assert_eq!(
             evaluate_cmdline("echo --message=👨\u{200d}👩\u{200d}👧", cwd, 0).kind,
             DecisionKind::Allow
         );
+        assert_eq!(
+            evaluate_cmdline("echo -m👨\u{200d}👩\u{200d}👧", cwd, 0).kind,
+            DecisionKind::Allow
+        );
+        // Invisible char immediately after '-' in short option must still be caught.
+        let dec_short = evaluate_cmdline("echo -\u{200b}m hi", cwd, 0);
+        assert_eq!(dec_short.kind, DecisionKind::ForceAsk);
+        assert!(dec_short.reason.contains("U+200B"));
+
         // Extra Unicode smuggling ranges (Tag, Soft Hyphen, LRM).
         assert!(is_invisible_smuggling_char('\u{e0041}'));
         assert!(is_invisible_smuggling_char('\u{00ad}'));
@@ -5622,14 +5684,31 @@ mod tests {
     }
 
     #[test]
+    fn unicode_process_hook_input_e2e_forces_ask() {
+        let input = r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"echo \u202e"}},"cwd":"/tmp"}"#;
+        let dec = process_hook_input(input);
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("Bidi") && dec.reason.contains("U+202E"));
+    }
+
+    #[test]
     fn unicode_force_ask_never_downgrades_deny() {
         let cwd = Path::new("/tmp");
-        // Bidi/invisible smuggling must never downgrade a higher-severity decision
-        // (and when the underlying command is ForceAsk, it stays ForceAsk).
+        // Severity merge invariant: ForceAsk from Unicode smuggling must never downgrade Deny.
+        let mut best = HookDecision::deny("test deny");
+        if let Some(u_dec) = check_tokens_unicode_smuggling(&[String::from("g\u{200b}it")]) {
+            assert_eq!(u_dec.kind, DecisionKind::ForceAsk);
+            if u_dec.kind > best.kind {
+                best = u_dec;
+            }
+        }
+        assert_eq!(best.kind, DecisionKind::Deny);
+        assert_eq!(best.reason, "test deny");
+
+        // Underlying ForceAsk command with Bidi comment remains at least ForceAsk.
         let base_dec = evaluate_cmdline("rm -rf /", cwd, 0);
         let with_bidi = evaluate_cmdline("rm -rf / # \u{202e}", cwd, 0);
         assert!(with_bidi.kind >= base_dec.kind);
         assert_eq!(with_bidi.kind, base_dec.kind);
-        assert!(check_tokens_unicode_smuggling(&[String::from("g\u{200b}it")]).is_some());
     }
 }
