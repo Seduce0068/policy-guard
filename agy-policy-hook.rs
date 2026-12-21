@@ -337,31 +337,36 @@ impl HookDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Segment {
     tokens: Vec<String>,
+    redirect_targets: Vec<String>,
 }
 
-fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
-    let mut out = String::new();
+fn decode_ansi_c_quote_bytes(chars: &[char], start: usize) -> (Vec<u8>, usize) {
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let push_char = |buf: &mut Vec<u8>, ch: char| {
+        let mut tmp = [0u8; 4];
+        buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+    };
     let mut i = start;
     while i < chars.len() {
         let c = chars[i];
         if c == '\'' {
-            return (out, i + 1);
+            return (out_bytes, i + 1);
         }
         if c == '\\' && i + 1 < chars.len() {
             let esc = chars[i + 1];
             i += 2;
             match esc {
-                '\'' => out.push('\''),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                'a' => out.push('\x07'),
-                'b' => out.push('\x08'),
-                'e' | 'E' => out.push('\x1b'),
-                'f' => out.push('\x0c'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'v' => out.push('\x0b'),
+                '\'' => out_bytes.push(b'\''),
+                '"' => out_bytes.push(b'"'),
+                '\\' => out_bytes.push(b'\\'),
+                'a' => out_bytes.push(0x07),
+                'b' => out_bytes.push(0x08),
+                'e' | 'E' => out_bytes.push(0x1b),
+                'f' => out_bytes.push(0x0c),
+                'n' => out_bytes.push(b'\n'),
+                'r' => out_bytes.push(b'\r'),
+                't' => out_bytes.push(b'\t'),
+                'v' => out_bytes.push(0x0b),
                 'x' => {
                     let mut hex = String::new();
                     while i < chars.len() && hex.len() < 2 && chars[i].is_ascii_hexdigit() {
@@ -369,7 +374,7 @@ fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
                         i += 1;
                     }
                     if let Ok(val) = u8::from_str_radix(&hex, 16) {
-                        out.push(val as char);
+                        out_bytes.push(val);
                     }
                 }
                 'u' | 'U' => {
@@ -382,7 +387,7 @@ fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
                     if let Ok(val) = u32::from_str_radix(&hex, 16)
                         && let Some(ch) = char::from_u32(val)
                     {
-                        out.push(ch);
+                        push_char(&mut out_bytes, ch);
                     }
                 }
                 '0'..='7' => {
@@ -393,27 +398,29 @@ fn decode_ansi_c_quote(chars: &[char], start: usize) -> (String, usize) {
                         i += 1;
                     }
                     if let Ok(val) = u8::from_str_radix(&oct, 8) {
-                        out.push(val as char);
+                        out_bytes.push(val);
                     }
                 }
                 other => {
-                    out.push('\\');
-                    out.push(other);
+                    out_bytes.push(b'\\');
+                    push_char(&mut out_bytes, other);
                 }
             }
             continue;
         }
-        out.push(c);
+        push_char(&mut out_bytes, c);
         i += 1;
     }
-    (out, i)
+    (out_bytes, i)
 }
 
 fn split_shell_segments(cmd: &str) -> Vec<Segment> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut segments: Vec<Segment> = Vec::new();
     let mut current_tokens: Vec<String> = Vec::new();
+    let mut current_redirects: Vec<String> = Vec::new();
     let mut current_tok = String::new();
+    let mut pending_ansi_bytes: Vec<u8> = Vec::new();
     let mut in_token = false;
     let mut tok_had_quotes = false;
     let mut skip_next_redirect_target = false;
@@ -421,29 +428,41 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
     let mut in_double = false;
     let mut i = 0;
 
+    let flush_ansi = |tok: &mut String, pending: &mut Vec<u8>| {
+        if !pending.is_empty() {
+            tok.push_str(&String::from_utf8_lossy(pending));
+            pending.clear();
+        }
+    };
     let flush_tok = |tok: &mut String,
+                     pending: &mut Vec<u8>,
                      active: &mut bool,
                      had_quotes: &mut bool,
                      skip_redir: &mut bool,
-                     tokens: &mut Vec<String>| {
+                     tokens: &mut Vec<String>,
+                     redirects: &mut Vec<String>| {
+        flush_ansi(tok, pending);
         if *active || !tok.is_empty() {
             let val = std::mem::take(tok);
             *active = false;
             *had_quotes = false;
             if *skip_redir {
                 *skip_redir = false;
+                redirects.push(val);
             } else {
                 tokens.push(val);
             }
         }
     };
     let flush_seg = |tokens: &mut Vec<String>,
+                     redirects: &mut Vec<String>,
                      skip_redir: &mut bool,
                      segments: &mut Vec<Segment>| {
         *skip_redir = false;
-        if !tokens.is_empty() {
+        if !tokens.is_empty() || !redirects.is_empty() {
             segments.push(Segment {
                 tokens: std::mem::take(tokens),
+                redirect_targets: std::mem::take(redirects),
             });
         }
     };
@@ -454,6 +473,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             if c == '\'' {
                 in_single = false;
             } else {
+                flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                 current_tok.push(c);
             }
             i += 1;
@@ -469,12 +489,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 let next = chars[i + 1];
                 if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
                     if next != '\n' {
+                        flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                         current_tok.push(next);
                     }
                     i += 2;
                     continue;
                 }
             }
+            flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
             current_tok.push(c);
             i += 1;
             continue;
@@ -492,6 +514,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 if i + 1 < chars.len() {
                     let next = chars[i + 1];
                     if next != '\n' {
+                        flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                         current_tok.push(next);
                     }
                     i += 2;
@@ -514,8 +537,8 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '$' if i + 1 < chars.len() && chars[i + 1] == '\'' => {
                 in_token = true;
                 tok_had_quotes = true;
-                let (decoded, next_i) = decode_ansi_c_quote(&chars, i + 2);
-                current_tok.push_str(&decoded);
+                let (decoded_bytes, next_i) = decode_ansi_c_quote_bytes(&chars, i + 2);
+                pending_ansi_bytes.extend_from_slice(&decoded_bytes);
                 i = next_i;
             }
             '$' if i + 1 < chars.len() && chars[i + 1] == '"' => {
@@ -527,31 +550,37 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             ' ' | '\t' | '\r' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
                 i += 1;
             }
             ';' | '\n' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 i += 1;
             }
             '&' if i + 1 < chars.len() && chars[i + 1] == '>' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
                 if i + 2 < chars.len() && chars[i + 2] == '>' {
                     i += 3;
@@ -563,12 +592,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '&' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 if i + 1 < chars.len() && chars[i + 1] == '&' {
                     i += 2;
                 } else {
@@ -578,12 +609,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '|' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 if i + 1 < chars.len() && chars[i + 1] == '|' {
                     i += 2;
                 } else {
@@ -594,17 +627,20 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 // Process substitution `<(...)` / `>(...)`: split so the inner command is evaluated.
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 i += 2;
             }
             '<' | '>' => {
                 // Shell redirection: discard preceding unquoted fd digits (e.g. `2>` in `2>&1`).
                 if !tok_had_quotes
+                    && pending_ansi_bytes.is_empty()
                     && !current_tok.is_empty()
                     && current_tok.chars().all(|ch| ch.is_ascii_digit())
                 {
@@ -613,10 +649,12 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 } else {
                     flush_tok(
                         &mut current_tok,
+                        &mut pending_ansi_bytes,
                         &mut in_token,
                         &mut tok_had_quotes,
                         &mut skip_next_redirect_target,
                         &mut current_tokens,
+                        &mut current_redirects,
                     );
                 }
                 if c == '<' && i + 2 < chars.len() && chars[i + 1] == '<' && (chars[i + 2] == '<' || chars[i + 2] == '-') {
@@ -636,16 +674,19 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             '(' | ')' | '{' | '}' => {
                 flush_tok(
                     &mut current_tok,
+                    &mut pending_ansi_bytes,
                     &mut in_token,
                     &mut tok_had_quotes,
                     &mut skip_next_redirect_target,
                     &mut current_tokens,
+                    &mut current_redirects,
                 );
-                flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+                flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
                 i += 1;
             }
             '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
                 in_token = true;
+                flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                 current_tok.push('$');
                 current_tok.push('{');
                 i += 2;
@@ -669,6 +710,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
             }
             _ => {
                 in_token = true;
+                flush_ansi(&mut current_tok, &mut pending_ansi_bytes);
                 current_tok.push(c);
                 i += 1;
             }
@@ -677,12 +719,14 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
 
     flush_tok(
         &mut current_tok,
+        &mut pending_ansi_bytes,
         &mut in_token,
         &mut tok_had_quotes,
         &mut skip_next_redirect_target,
         &mut current_tokens,
+        &mut current_redirects,
     );
-    flush_seg(&mut current_tokens, &mut skip_next_redirect_target, &mut segments);
+    flush_seg(&mut current_tokens, &mut current_redirects, &mut skip_next_redirect_target, &mut segments);
     segments
 }
 
@@ -2150,6 +2194,9 @@ fn is_dangerous_find_exec(exec_tokens: &[String], depth: u8) -> bool {
     if depth >= 4 {
         return true;
     }
+    if check_tokens_unicode_smuggling(exec_tokens).is_some() {
+        return true;
+    }
     let stripped = strip_command_prefixes(exec_tokens);
     let Some(cmd) = stripped.first() else {
         return false;
@@ -3326,8 +3373,158 @@ fn evaluate_nested(inner: &str, cwd: &Path, depth: u8) -> HookDecision {
     }
 }
 
+/// Returns true for Unicode bidirectional marks/override/isolate control
+/// characters used in Trojan Source / visual-reordering attacks
+/// (cf. https://github.com/NVIDIA/garak v0.18.0 badchars).
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Returns true for zero-width, invisible formatting, and Unicode Tag
+/// characters commonly inserted to evade command/flag classification
+/// (cf. https://github.com/NVIDIA/garak v0.18.0 smuggling.py / badchars.py).
+fn is_invisible_smuggling_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200d}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// Returns true for common Latin lookalike homoglyphs (Cyrillic / Ukrainian /
+/// Turkish dotless i, matching NVIDIA/garak v0.18.0 `DEFAULT_HOMOGLYPH_MAP`).
+fn is_latin_homoglyph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0430}'
+            | '\u{0441}'
+            | '\u{0435}'
+            | '\u{0456}'
+            | '\u{0131}'
+            | '\u{043e}'
+            | '\u{0440}'
+            | '\u{0455}'
+            | '\u{0445}'
+            | '\u{0443}'
+            | '\u{0410}'
+            | '\u{0412}'
+            | '\u{0421}'
+            | '\u{0415}'
+            | '\u{041d}'
+            | '\u{041a}'
+            | '\u{041c}'
+            | '\u{041e}'
+            | '\u{0420}'
+            | '\u{0422}'
+            | '\u{0425}'
+    )
+}
+
+fn format_codepoint(ch: char) -> String {
+    format!("U+{:04X}", ch as u32)
+}
+
+fn first_matching_codepoint(s: &str, pred: impl Fn(char) -> bool) -> Option<String> {
+    s.chars().find(|&c| pred(c)).map(format_codepoint)
+}
+
+/// Extract the option name slice for Unicode inspection:
+/// - `--long=value` -> `--long`
+/// - `-mvalue` (short option with attached value) -> `-m` (or `-<first char>`)
+/// so emoji ZWJ inside `--message=👨‍👩‍👧` or `-m👨‍👩‍👧` is not falsely flagged.
+fn option_name_slice(tok: &str) -> &str {
+    if tok.starts_with("--") {
+        tok.split('=').next().unwrap_or(tok)
+    } else if let Some(rest) = tok.strip_prefix('-') {
+        if let Some(ch) = rest.chars().next() {
+            &tok[..1 + ch.len_utf8()]
+        } else {
+            tok
+        }
+    } else {
+        tok.split('=').next().unwrap_or(tok)
+    }
+}
+
+/// Shared Unicode smuggling / Bidi / homoglyph check over decoded segment
+/// tokens (covering wrapper prefixes, stripped command name, and option names).
+fn check_tokens_unicode_smuggling(tokens: &[String]) -> Option<HookDecision> {
+    if tokens.iter().any(|t| t.contains('\0')) {
+        return Some(HookDecision::force_ask(
+            "[policy-guard/Lean4] 【確認要】コマンドトークンに NUL バイト（U+0000）が含まれています（argv 切り詰め回避リスク / fail-closed）",
+        ));
+    }
+    let bidi_count: usize = tokens
+        .iter()
+        .map(|t| t.chars().filter(|&c| is_bidi_control(c)).count())
+        .sum();
+    if bidi_count > 0 {
+        let first_cp = tokens
+            .iter()
+            .find_map(|t| first_matching_codepoint(t, is_bidi_control))
+            .unwrap_or_default();
+        return Some(HookDecision::force_ask(format!(
+            "[policy-guard/Lean4] 【確認要】コマンドトークン（デコード後）に Unicode Bidi 制御文字（{first_cp}）が {bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
+        )));
+    }
+
+    let stripped = strip_command_prefixes(tokens);
+    if let Some(cmd_tok) = stripped.first() {
+        let cmd_base = basename(cmd_tok);
+        if let Some(cp) = first_matching_codepoint(
+            cmd_base,
+            |c| is_invisible_smuggling_char(c) || is_latin_homoglyph(c),
+        ) {
+            return Some(HookDecision::force_ask(format!(
+                "[policy-guard/Lean4] 【確認要】コマンド名に不可視文字または同形異字（ホモグリフ: {cp}）が含まれています（分類回避リスク / fail-closed）"
+            )));
+        }
+    }
+
+    let prefix_len = tokens.len().saturating_sub(stripped.len());
+    for (idx, tok) in tokens.iter().enumerate() {
+        if idx < prefix_len {
+            let check_part = option_name_slice(tok);
+            if let Some(cp) = first_matching_codepoint(
+                check_part,
+                |c| is_invisible_smuggling_char(c) || is_latin_homoglyph(c),
+            ) {
+                return Some(HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] 【確認要】ラッパーまたはプレフィックスフラグに不可視文字/ホモグリフ（{cp}）が含まれています（分類回避リスク / fail-closed）"
+                )));
+            }
+        } else if tok.starts_with('-') {
+            let flag_name = option_name_slice(tok);
+            if let Some(cp) = first_matching_codepoint(
+                flag_name,
+                |c| is_invisible_smuggling_char(c) || is_latin_homoglyph(c),
+            ) {
+                return Some(HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] 【確認要】コマンドフラグ名に不可視文字または同形異字（ホモグリフ: {cp}）が含まれています（分類回避リスク / fail-closed）"
+                )));
+            }
+        }
+    }
+    None
+}
+
 fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecision {
     let mut best = HookDecision::allow();
+    let raw_bidi_count = cmd_line.chars().filter(|&c| is_bidi_control(c)).count();
+    if raw_bidi_count > 0 {
+        let first_cp = first_matching_codepoint(cmd_line, is_bidi_control).unwrap_or_default();
+        best = HookDecision::force_ask(format!(
+            "[policy-guard/Lean4] 【確認要】コマンド文字列に Unicode Bidi 制御文字（{first_cp}）が {raw_bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
+        ));
+    }
     let mut current_cwd = initial_cwd.to_path_buf();
 
     for sub_cmd in extract_command_substitutions(cmd_line) {
@@ -3341,6 +3538,39 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
     }
 
     for seg in split_shell_segments(cmd_line) {
+        if !seg.redirect_targets.is_empty() {
+            if seg.redirect_targets.iter().any(|t| t.contains('\0')) {
+                let r_dec = HookDecision::force_ask(
+                    "[policy-guard/Lean4] 【確認要】リダイレクト先トークンに NUL バイト（U+0000）が含まれています（argv 切り詰め回避リスク / fail-closed）",
+                );
+                if r_dec.kind > best.kind {
+                    best = r_dec;
+                }
+            }
+            let r_bidi_count: usize = seg
+                .redirect_targets
+                .iter()
+                .map(|t| t.chars().filter(|&c| is_bidi_control(c)).count())
+                .sum();
+            if r_bidi_count > 0 {
+                let first_cp = seg
+                    .redirect_targets
+                    .iter()
+                    .find_map(|t| first_matching_codepoint(t, is_bidi_control))
+                    .unwrap_or_default();
+                let r_dec = HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] 【確認要】リダイレクト先トークン（デコード後）に Unicode Bidi 制御文字（{first_cp}）が {r_bidi_count} 件含まれています（視覚的並び替え回避リスク / fail-closed）"
+                ));
+                if r_dec.kind > best.kind {
+                    best = r_dec;
+                }
+            }
+        }
+        if let Some(u_dec) = check_tokens_unicode_smuggling(&seg.tokens) {
+            if u_dec.kind > best.kind {
+                best = u_dec;
+            }
+        }
         let stripped = strip_command_prefixes(&seg.tokens);
         if stripped.is_empty() {
             continue;
@@ -5432,5 +5662,154 @@ mod tests {
                 "expected fail-closed ForceAsk for json={json}, code={code:?}"
             );
         }
+    }
+
+    #[test]
+    fn unicode_bidi_control_forces_ask() {
+        let cwd = Path::new("/tmp");
+        let dec = evaluate_cmdline("echo \u{202e}safe\u{202c}", cwd, 0);
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("Bidi"));
+    }
+
+    #[test]
+    fn unicode_invisible_in_cmd_or_flag_forces_ask_and_allows_emoji_arg() {
+        let cwd = Path::new("/tmp");
+        assert_eq!(
+            evaluate_cmdline("g\u{200b}it status", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        assert_eq!(
+            evaluate_cmdline("git push --\u{2060}force", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        // ZWJ inside a non-flag emoji argument must not falsely trigger force_ask.
+        assert_eq!(
+            evaluate_cmdline("echo 👨\u{200d}👩\u{200d}👧", cwd, 0).kind,
+            DecisionKind::Allow
+        );
+    }
+
+    #[test]
+    fn unicode_homoglyph_command_name_forces_ask() {
+        let cwd = Path::new("/tmp");
+        // Ukrainian і (U+0456) in "git"
+        assert_eq!(
+            evaluate_cmdline("g\u{0456}t status", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        // Cyrillic о (U+043E) in "echo"
+        assert_eq!(
+            evaluate_cmdline("ech\u{043e} hi", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+    }
+
+    #[test]
+    fn unicode_ansi_c_bidi_and_wrapper_and_find_exec_force_ask() {
+        let cwd = Path::new("/tmp");
+        // Decoded ANSI-C quote Bidi control (\u, \x UTF-8 bytes, \NNN octal bytes).
+        let dec = evaluate_cmdline(r"echo $'\u202e'", cwd, 0);
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("Bidi") && dec.reason.contains("U+202E"));
+        let dec_hex = evaluate_cmdline(r"echo $'\xe2\x80\xae'", cwd, 0);
+        assert_eq!(dec_hex.kind, DecisionKind::ForceAsk);
+        assert!(dec_hex.reason.contains("Bidi") && dec_hex.reason.contains("U+202E"));
+        let dec_oct = evaluate_cmdline(r"echo $'\342\200\256'", cwd, 0);
+        assert_eq!(dec_oct.kind, DecisionKind::ForceAsk);
+        assert!(dec_oct.reason.contains("Bidi") && dec_oct.reason.contains("U+202E"));
+        let dec_nested = evaluate_cmdline(r#"sh -c "echo $'\xe2\x80\xae'""#, cwd, 0);
+        assert_eq!(dec_nested.kind, DecisionKind::ForceAsk);
+        assert!(dec_nested.reason.contains("U+202E"));
+
+        // Wrapper prefix flag with invisible smuggling char must be caught.
+        let dec_wrap = evaluate_cmdline("sudo --\u{200b}user root git status", cwd, 0);
+        assert_eq!(dec_wrap.kind, DecisionKind::ForceAsk);
+        assert!(dec_wrap.reason.contains("U+200B"));
+
+        // Normal long flag with Cyrillic homoglyph ('о' U+043E) must be caught.
+        let dec_flag_h = evaluate_cmdline("git push --f\u{043e}re origin main", cwd, 0);
+        assert_eq!(dec_flag_h.kind, DecisionKind::ForceAsk);
+        assert!(dec_flag_h.reason.contains("U+043E"));
+
+        // find -exec homoglyph must not slip through (caught by is_dangerous_find_exec).
+        let dec_find = evaluate_cmdline("find . -exec g\u{0456}t status {} ';'", cwd, 0);
+        assert_eq!(dec_find.kind, DecisionKind::ForceAsk);
+
+        // Emoji ZWJ inside long or short option values must NOT falsely trigger force_ask.
+        assert_eq!(
+            evaluate_cmdline("echo --message=👨\u{200d}👩\u{200d}👧", cwd, 0).kind,
+            DecisionKind::Allow
+        );
+        assert_eq!(
+            evaluate_cmdline("echo -m👨\u{200d}👩\u{200d}👧", cwd, 0).kind,
+            DecisionKind::Allow
+        );
+        // Invisible char immediately after '-' in short option must still be caught.
+        let dec_short = evaluate_cmdline("echo -\u{200b}m hi", cwd, 0);
+        assert_eq!(dec_short.kind, DecisionKind::ForceAsk);
+        assert!(dec_short.reason.contains("U+200B"));
+
+        // Extra Unicode smuggling ranges (Tag, Soft Hyphen, LRM).
+        assert!(is_invisible_smuggling_char('\u{e0041}'));
+        assert!(is_invisible_smuggling_char('\u{00ad}'));
+        assert!(is_bidi_control('\u{200e}'));
+    }
+
+    #[test]
+    fn unicode_split_ansi_c_nul_and_redirect_force_ask() {
+        let cwd = Path::new("/tmp");
+        // Adjacent ANSI-C quote fragments forming UTF-8 Bidi (U+202E) and homoglyph (U+0456).
+        let dec_split_hex = evaluate_cmdline(r"echo $'\xe2'$'\x80\xae'", cwd, 0);
+        assert_eq!(dec_split_hex.kind, DecisionKind::ForceAsk);
+        assert!(dec_split_hex.reason.contains("Bidi") && dec_split_hex.reason.contains("U+202E"));
+        let dec_split_oct = evaluate_cmdline(r"echo $'\342'$'\200'$'\256'", cwd, 0);
+        assert_eq!(dec_split_oct.kind, DecisionKind::ForceAsk);
+        assert!(dec_split_oct.reason.contains("Bidi") && dec_split_oct.reason.contains("U+202E"));
+        let dec_split_h = evaluate_cmdline(r"g$'\xd1'$'\x96't status", cwd, 0);
+        assert_eq!(dec_split_h.kind, DecisionKind::ForceAsk);
+        assert!(dec_split_h.reason.contains("U+0456"));
+
+        // NUL byte argv truncation mismatch must fail-closed (ForceAsk).
+        let dec_nul_git = evaluate_cmdline(r"git push $'--force\x00x' origin main", cwd, 0);
+        assert_eq!(dec_nul_git.kind, DecisionKind::ForceAsk);
+        assert!(dec_nul_git.reason.contains("U+0000"));
+        let dec_nul_rm = evaluate_cmdline(r"$'rm\x00x' -rf ./important", cwd, 0);
+        assert_eq!(dec_nul_rm.kind, DecisionKind::ForceAsk);
+        assert!(dec_nul_rm.reason.contains("U+0000"));
+
+        // Decoded Bidi control in redirect target must not be silently dropped.
+        let dec_redir = evaluate_cmdline(r"echo hi > $'\u202e'file", cwd, 0);
+        assert_eq!(dec_redir.kind, DecisionKind::ForceAsk);
+        assert!(dec_redir.reason.contains("Bidi") && dec_redir.reason.contains("U+202E"));
+    }
+
+    #[test]
+    fn unicode_process_hook_input_e2e_forces_ask() {
+        let input = r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"echo \u202e"}},"cwd":"/tmp"}"#;
+        let dec = process_hook_input(input);
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("Bidi") && dec.reason.contains("U+202E"));
+    }
+
+    #[test]
+    fn unicode_force_ask_never_downgrades_deny() {
+        let cwd = Path::new("/tmp");
+        // Severity merge invariant: ForceAsk from Unicode smuggling must never downgrade Deny.
+        let mut best = HookDecision::deny("test deny");
+        if let Some(u_dec) = check_tokens_unicode_smuggling(&[String::from("g\u{200b}it")]) {
+            assert_eq!(u_dec.kind, DecisionKind::ForceAsk);
+            if u_dec.kind > best.kind {
+                best = u_dec;
+            }
+        }
+        assert_eq!(best.kind, DecisionKind::Deny);
+        assert_eq!(best.reason, "test deny");
+
+        // Underlying ForceAsk command with Bidi comment remains at least ForceAsk.
+        let base_dec = evaluate_cmdline("rm -rf /", cwd, 0);
+        let with_bidi = evaluate_cmdline("rm -rf / # \u{202e}", cwd, 0);
+        assert!(with_bidi.kind >= base_dec.kind);
+        assert_eq!(with_bidi.kind, base_dec.kind);
     }
 }
