@@ -3326,7 +3326,55 @@ fn evaluate_nested(inner: &str, cwd: &Path, depth: u8) -> HookDecision {
     }
 }
 
+/// Returns true for Unicode bidirectional override/isolate control characters
+/// used in Trojan Source / visual-reordering attacks (cf. garak badchars).
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Returns true for zero-width and invisible formatting characters commonly
+/// inserted to evade command/flag classification (cf. garak badchars).
+fn is_invisible_smuggling_char(c: char) -> bool {
+    matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}')
+}
+
+/// Returns true for common Latin lookalike homoglyphs (Cyrillic / Ukrainian /
+/// Turkish dotless i, matching garak's `DEFAULT_HOMOGLYPH_MAP`).
+fn is_latin_homoglyph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0430}'
+            | '\u{0441}'
+            | '\u{0435}'
+            | '\u{0456}'
+            | '\u{0131}'
+            | '\u{043e}'
+            | '\u{0440}'
+            | '\u{0455}'
+            | '\u{0445}'
+            | '\u{0443}'
+            | '\u{0410}'
+            | '\u{0412}'
+            | '\u{0421}'
+            | '\u{0415}'
+            | '\u{041d}'
+            | '\u{041a}'
+            | '\u{041c}'
+            | '\u{041e}'
+            | '\u{0420}'
+            | '\u{0422}'
+            | '\u{0425}'
+    )
+}
+
 fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecision {
+    let bidi_count = cmd_line.chars().filter(|&c| is_bidi_control(c)).count();
+    if bidi_count > 0 {
+        return HookDecision::force_ask(format!(
+            "コマンド文字列に Unicode Bidi 制御文字が {bidi_count} 件含まれています（視覚的並び替え回避リスク）"
+        ));
+    }
+
     let mut best = HookDecision::allow();
     let mut current_cwd = initial_cwd.to_path_buf();
 
@@ -3348,6 +3396,22 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
         let prefix_len = seg.tokens.len().saturating_sub(stripped.len());
         let env_git_override = extract_git_env_overrides(&seg.tokens[..prefix_len]);
         let cmd_base = basename(&stripped[0]);
+
+        if cmd_base.chars().any(is_invisible_smuggling_char)
+            || cmd_base.chars().any(is_latin_homoglyph)
+        {
+            return HookDecision::force_ask(
+                "コマンド名に不可視文字または同形異字（ホモグリフ）が含まれています（分類回避リスク）",
+            );
+        }
+        if stripped[1..]
+            .iter()
+            .any(|tok| tok.starts_with('-') && tok.chars().any(is_invisible_smuggling_char))
+        {
+            return HookDecision::force_ask(
+                "コマンドフラグに不可視文字が含まれています（分類回避リスク）",
+            );
+        }
 
         if cmd_base == "cd" {
             let mut cd_idx = 1;
@@ -5432,5 +5496,46 @@ mod tests {
                 "expected fail-closed ForceAsk for json={json}, code={code:?}"
             );
         }
+    }
+
+    #[test]
+    fn unicode_bidi_control_forces_ask() {
+        let cwd = Path::new("/tmp");
+        let dec = evaluate_cmdline("echo \u{202e}safe\u{202c}", cwd, 0);
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(dec.reason.contains("Bidi"));
+    }
+
+    #[test]
+    fn unicode_invisible_in_cmd_or_flag_forces_ask_and_allows_emoji_arg() {
+        let cwd = Path::new("/tmp");
+        assert_eq!(
+            evaluate_cmdline("g\u{200b}it status", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        assert_eq!(
+            evaluate_cmdline("git push --\u{2060}force", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        // ZWJ inside a non-flag emoji argument must not falsely trigger force_ask.
+        assert_eq!(
+            evaluate_cmdline("echo 👨\u{200d}👩\u{200d}👧", cwd, 0).kind,
+            DecisionKind::Allow
+        );
+    }
+
+    #[test]
+    fn unicode_homoglyph_command_name_forces_ask() {
+        let cwd = Path::new("/tmp");
+        // Ukrainian і (U+0456) in "git"
+        assert_eq!(
+            evaluate_cmdline("g\u{0456}t status", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
+        // Cyrillic о (U+043E) in "echo"
+        assert_eq!(
+            evaluate_cmdline("ech\u{043e} hi", cwd, 0).kind,
+            DecisionKind::ForceAsk
+        );
     }
 }
