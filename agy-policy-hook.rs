@@ -4787,7 +4787,7 @@ mod tests {
         let non_git = make_temp_dir("pub-non-git");
         let dec = check_public_push_sanitization_with(&non_git, Some(Path::new("/home/example")))
             .expect("non-git path must fail-closed");
-        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert_eq!(dec.kind, DecisionKind::Deny);
         let _ = fs::remove_dir_all(&non_git);
 
         let repo = make_temp_git_repo("pub-no-home");
@@ -5039,11 +5039,12 @@ mod tests {
             ]),
             Some("git push --force origin main".to_string())
         );
-        let dir = env::temp_dir();
+        let dir = make_temp_git_repo("subshell-push");
         let dec_env_s = evaluate_cmdline("env -S 'git push --force origin main'", &dir, 0);
         assert_eq!(dec_env_s.kind, DecisionKind::ForceAsk);
         let dec_eval = evaluate_cmdline("eval 'git push --force origin main'", &dir, 0);
         assert_eq!(dec_eval.kind, DecisionKind::ForceAsk);
+        let _ = fs::remove_dir_all(&dir);
         let dec_subst = evaluate_cmdline("echo \"$(rm -rf ./important)\"", &dir, 0);
         assert_eq!(dec_subst.kind, DecisionKind::ForceAsk);
     }
@@ -5250,7 +5251,7 @@ mod tests {
         );
 
         // env -iS and bash -c -- must not bypass nested evaluation
-        let dir = env::temp_dir();
+        let dir = make_temp_git_repo("kw-push");
         assert_eq!(
             evaluate_cmdline("env -iS 'git push --force origin main'", &dir, 0).kind,
             DecisionKind::ForceAsk
@@ -5357,12 +5358,14 @@ mod tests {
         let subs = extract_command_substitutions(r#"echo $'\'' $(rm -rf /important)"#);
         assert_eq!(subs, vec!["rm -rf /important".to_string()]);
 
+        let ansi_repo = make_temp_git_repo("ansi-push");
         let dec = evaluate_cmdline(
             r#"echo $'\'' $(git push --force origin main)"#,
-            Path::new("/tmp"),
+            &ansi_repo,
             0,
         );
         assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        let _ = fs::remove_dir_all(&ansi_repo);
 
         // Nested $'\'' inside $(...) must not hide an outer/inner substitution.
         let nested_subs = extract_command_substitutions(r#"echo $(echo $'\'' && rm -rf /important)"#);
@@ -5376,12 +5379,14 @@ mod tests {
         );
         assert_eq!(env_trailing.kind, DecisionKind::ForceAsk);
 
+        let env_repo = make_temp_git_repo("env-split-push");
         let env_split_cmd = evaluate_cmdline(
             r#"env -S "git push" --force origin main"#,
-            Path::new("/tmp"),
+            &env_repo,
             0,
         );
         assert_eq!(env_split_cmd.kind, DecisionKind::ForceAsk);
+        let _ = fs::remove_dir_all(&env_repo);
 
         let env_empty_split = evaluate_cmdline(
             r#"env -S "" rm -rf /important"#,
@@ -5830,10 +5835,12 @@ mod tests {
             evaluate_cmdline("g\u{200b}it status", cwd, 0).kind,
             DecisionKind::ForceAsk
         );
+        let u_repo = make_temp_git_repo("u-invis-push");
         assert_eq!(
-            evaluate_cmdline("git push --\u{2060}force", cwd, 0).kind,
+            evaluate_cmdline("git push --\u{2060}force", &u_repo, 0).kind,
             DecisionKind::ForceAsk
         );
+        let _ = fs::remove_dir_all(&u_repo);
         // ZWJ inside a non-flag emoji argument must not falsely trigger force_ask.
         assert_eq!(
             evaluate_cmdline("echo 👨\u{200d}👩\u{200d}👧", cwd, 0).kind,
@@ -5879,9 +5886,11 @@ mod tests {
         assert!(dec_wrap.reason.contains("U+200B"));
 
         // Normal long flag with Cyrillic homoglyph ('о' U+043E) must be caught.
-        let dec_flag_h = evaluate_cmdline("git push --f\u{043e}re origin main", cwd, 0);
+        let h_repo = make_temp_git_repo("u-homoglyph-push");
+        let dec_flag_h = evaluate_cmdline("git push --f\u{043e}re origin main", &h_repo, 0);
         assert_eq!(dec_flag_h.kind, DecisionKind::ForceAsk);
         assert!(dec_flag_h.reason.contains("U+043E"));
+        let _ = fs::remove_dir_all(&h_repo);
 
         // find -exec homoglyph must not slip through (caught by is_dangerous_find_exec).
         let dec_find = evaluate_cmdline("find . -exec g\u{0456}t status {} ';'", cwd, 0);
@@ -5922,9 +5931,11 @@ mod tests {
         assert!(dec_split_h.reason.contains("U+0456"));
 
         // NUL byte argv truncation mismatch must fail-closed (ForceAsk).
-        let dec_nul_git = evaluate_cmdline(r"git push $'--force\x00x' origin main", cwd, 0);
+        let nul_repo = make_temp_git_repo("u-nul-push");
+        let dec_nul_git = evaluate_cmdline(r"git push $'--force\x00x' origin main", &nul_repo, 0);
         assert_eq!(dec_nul_git.kind, DecisionKind::ForceAsk);
         assert!(dec_nul_git.reason.contains("U+0000"));
+        let _ = fs::remove_dir_all(&nul_repo);
         let dec_nul_rm = evaluate_cmdline(r"$'rm\x00x' -rf ./important", cwd, 0);
         assert_eq!(dec_nul_rm.kind, DecisionKind::ForceAsk);
         assert!(dec_nul_rm.reason.contains("U+0000"));
