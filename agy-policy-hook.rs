@@ -3987,8 +3987,20 @@ fn append_audit_line(path: &Path, line: &str) {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => return,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
     if let Ok(mut file) = opts.open(path) {
-        let _ = writeln!(file, "{line}");
+        if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+            return;
+        }
+        let mut buf = String::with_capacity(line.len() + 1);
+        buf.push_str(line);
+        buf.push('\n');
+        let _ = file.write_all(buf.as_bytes());
     }
 }
 
