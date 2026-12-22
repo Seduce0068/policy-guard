@@ -5974,11 +5974,11 @@ mod tests {
     #[test]
     fn audit_log_path_and_append_work() {
         assert_eq!(
-            resolve_audit_log_path_from(Some("off"), Some("/xdg"), Some("/home/u")),
+            resolve_audit_log_path_from(Some("off"), Some("/xdg"), Some("/example-home")),
             None
         );
         assert_eq!(
-            resolve_audit_log_path_from(None, Some("/xdg"), Some("/home/u")),
+            resolve_audit_log_path_from(None, Some("/xdg"), Some("/example-home")),
             Some(PathBuf::from("/xdg/policy-guard/audit.jsonl"))
         );
         let tmp = env::temp_dir().join(format!("agy-audit-test-{}.jsonl", std::process::id()));

@@ -1644,24 +1644,24 @@ mod tests {
     #[test]
     fn audit_log_path_resolution_respects_opt_out_and_xdg() {
         assert_eq!(
-            resolve_audit_log_path_from(Some("off"), Some("/xdg"), Some("/home/u")),
+            resolve_audit_log_path_from(Some("off"), Some("/xdg"), Some("/example-home")),
             None
         );
         assert_eq!(
-            resolve_audit_log_path_from(Some("0"), None, Some("/home/u")),
+            resolve_audit_log_path_from(Some("0"), None, Some("/example-home")),
             None
         );
         assert_eq!(
-            resolve_audit_log_path_from(Some("/tmp/custom.jsonl"), Some("/xdg"), Some("/home/u")),
+            resolve_audit_log_path_from(Some("/tmp/custom.jsonl"), Some("/xdg"), Some("/example-home")),
             Some(PathBuf::from("/tmp/custom.jsonl"))
         );
         assert_eq!(
-            resolve_audit_log_path_from(None, Some("/xdg"), Some("/home/u")),
+            resolve_audit_log_path_from(None, Some("/xdg"), Some("/example-home")),
             Some(PathBuf::from("/xdg/policy-guard/audit.jsonl"))
         );
         assert_eq!(
-            resolve_audit_log_path_from(None, None, Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/state/policy-guard/audit.jsonl"))
+            resolve_audit_log_path_from(None, None, Some("/example-home")),
+            Some(PathBuf::from("/example-home/.local/state/policy-guard/audit.jsonl"))
         );
         assert_eq!(resolve_audit_log_path_from(None, None, None), None);
     }
