@@ -1521,6 +1521,12 @@ fn git_subcmd_value_opts(subcmd: &str) -> (&'static [&'static str], &'static [ch
         ),
         "reset" => (&["--pathspec-from-file"], &[]),
         "clean" => (&["--exclude"], &['e']),
+        "restore" => (&["--source", "--conflict", "--pathspec-from-file"], &['s']),
+        "checkout" => (
+            &["--orphan", "--conflict", "--pathspec-from-file"],
+            &['b', 'B'],
+        ),
+        "stash" => (&["--message", "--format", "--pathspec-from-file"], &['m']),
         "filter-repo" | "filter-branch" => (
             &[
                 "--path",
@@ -1753,6 +1759,124 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
                         }
                     }
                     if is_force && !is_dry_run {
+                        actions.push(MatchedAction::DestructiveDelete);
+                    }
+                }
+                "restore" => {
+                    // 既定では worktree を index の内容で上書きする。index だけを戻す
+                    // --staged 単独は `git reset`（非 --hard）と同等なので許可する。
+                    let mut staged = false;
+                    let mut worktree = false;
+                    let mut has_pathspec = false;
+                    let mut double_dash = false;
+                    let mut skip_next = false;
+                    for a in sub_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if !double_dash && a == "--" {
+                            double_dash = true;
+                            continue;
+                        }
+                        if double_dash {
+                            has_pathspec = true;
+                            continue;
+                        }
+                        if a.starts_with('-') && a != "-" {
+                            if a == "--staged" || short_opt_has_flag(a, 'S', short_val_opts) {
+                                staged = true;
+                            }
+                            if a == "--worktree" || short_opt_has_flag(a, 'W', short_val_opts) {
+                                worktree = true;
+                            }
+                            if a == "--pathspec-from-file"
+                                || a.starts_with("--pathspec-from-file=")
+                            {
+                                has_pathspec = true;
+                            }
+                            if long_val_opts.contains(&a.as_str())
+                                || short_opt_consumes_next_arg(a, short_val_opts)
+                            {
+                                skip_next = true;
+                            }
+                        } else {
+                            has_pathspec = true;
+                        }
+                    }
+                    if (worktree || !staged) && has_pathspec {
+                        actions.push(MatchedAction::HistoryRewrite);
+                    }
+                }
+                "checkout" => {
+                    // 通常のブランチ切替は未コミット変更を消さない。強制 (-f) と
+                    // `--` 以降の pathspec 指定だけが worktree の変更を破棄し得る。
+                    let mut is_force = false;
+                    let mut has_pathspec = false;
+                    let mut double_dash = false;
+                    let mut skip_next = false;
+                    for a in sub_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if !double_dash && a == "--" {
+                            double_dash = true;
+                            continue;
+                        }
+                        if double_dash {
+                            has_pathspec = true;
+                            continue;
+                        }
+                        if a.starts_with('-') && a != "-" {
+                            if a == "--force" || short_opt_has_flag(a, 'f', short_val_opts) {
+                                is_force = true;
+                            }
+                            if a == "--pathspec-from-file"
+                                || a.starts_with("--pathspec-from-file=")
+                            {
+                                has_pathspec = true;
+                            }
+                            if long_val_opts.contains(&a.as_str())
+                                || short_opt_consumes_next_arg(a, short_val_opts)
+                            {
+                                skip_next = true;
+                            }
+                        }
+                    }
+                    if is_force || has_pathspec {
+                        actions.push(MatchedAction::HistoryRewrite);
+                    }
+                }
+                "stash" => {
+                    // `git stash drop` / `clear` は保存済みの変更を削除する。
+                    let mut stash_action: Option<&str> = None;
+                    let mut double_dash = false;
+                    let mut skip_next = false;
+                    for a in sub_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if !double_dash && a == "--" {
+                            double_dash = true;
+                            continue;
+                        }
+                        if double_dash {
+                            continue;
+                        }
+                        if a.starts_with('-') && a != "-" {
+                            if long_val_opts.contains(&a.as_str())
+                                || short_opt_consumes_next_arg(a, short_val_opts)
+                            {
+                                skip_next = true;
+                            }
+                            continue;
+                        }
+                        stash_action = Some(a.as_str());
+                        break;
+                    }
+                    if matches!(stash_action, Some("drop" | "clear")) {
                         actions.push(MatchedAction::DestructiveDelete);
                     }
                 }
@@ -4104,6 +4228,98 @@ mod tests {
             vec![MatchedAction::HistoryRewrite]
         );
         assert!(classify_cmd_line("git reset --soft HEAD~1").is_empty());
+    }
+
+    #[test]
+    fn detects_git_restore_checkout_force_and_stash_drop() {
+        for cmd in [
+            "git restore .",
+            "git restore tracked/a.txt",
+            "git restore --source=HEAD~1 tracked/a.txt",
+            "git restore -s HEAD~1 .",
+            "git restore --worktree --staged .",
+            "git restore -W .",
+            "git restore --pathspec-from-file=list.txt",
+            "git checkout -f main",
+            "git checkout --force main",
+            "git checkout -- tracked/a.txt",
+            "git checkout main -- tracked/a.txt",
+            "git checkout --pathspec-from-file=list.txt",
+        ] {
+            assert_eq!(
+                classify_cmd_line(cmd),
+                vec![MatchedAction::HistoryRewrite],
+                "expected HistoryRewrite for: {cmd}"
+            );
+        }
+        for cmd in [
+            "git restore --staged tracked/a.txt",
+            "git restore -S tracked/a.txt",
+            "git restore --help",
+            "git checkout main",
+            "git checkout -b feature",
+            "git checkout --detach HEAD",
+            "git checkout -",
+        ] {
+            assert!(
+                classify_cmd_line(cmd).is_empty(),
+                "expected no action for: {cmd}"
+            );
+        }
+        for cmd in [
+            "git stash drop",
+            "git stash drop stash@{0}",
+            "git stash clear",
+            "git stash -q clear",
+        ] {
+            assert_eq!(
+                classify_cmd_line(cmd),
+                vec![MatchedAction::DestructiveDelete],
+                "expected DestructiveDelete for: {cmd}"
+            );
+        }
+        for cmd in [
+            "git stash",
+            "git stash push -m wip",
+            "git stash pop",
+            "git stash list",
+            "git stash push -- drop",
+        ] {
+            assert!(
+                classify_cmd_line(cmd).is_empty(),
+                "expected no action for: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_checkout_force_and_stash_drop_require_approval() {
+        for cmd in [
+            "git restore .",
+            "git checkout -f main",
+            "git checkout -- .",
+            "git stash drop",
+            "git stash clear",
+        ] {
+            assert_eq!(
+                evaluate_cmdline(cmd, Path::new("/tmp"), 0).kind,
+                DecisionKind::ForceAsk,
+                "expected ForceAsk for: {cmd}"
+            );
+        }
+        for cmd in [
+            "git checkout main",
+            "git checkout -b feature",
+            "git restore --staged tracked/a.txt",
+            "git stash",
+            "git stash pop",
+        ] {
+            assert_eq!(
+                evaluate_cmdline(cmd, Path::new("/tmp"), 0).kind,
+                DecisionKind::Allow,
+                "expected Allow for: {cmd}"
+            );
+        }
     }
 
     #[test]
