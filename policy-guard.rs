@@ -17,15 +17,16 @@
 
 use std::env;
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 
 const MAX_UNTRACKED_FILE_BYTES: u64 = 1_048_576;
 const MAX_TOTAL_UNTRACKED_BYTES: u64 = 16 * 1_048_576;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Default, Debug, Clone)]
 struct CliConfig {
@@ -1121,7 +1122,119 @@ fn run() -> Result<i32, String> {
         notes_json
     );
 
+    record_audit_event(
+        &decision,
+        is_allowed,
+        action,
+        &missing_facts,
+        total_latency_ms,
+        lean_latency_ms,
+    );
+
     Ok(if is_allowed { 0 } else { 1 })
+}
+
+
+fn resolve_audit_log_path_from(
+    explicit: Option<&str>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            // Fall through to default path when explicitly empty.
+        } else if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "none" | "false"
+        ) {
+            return None;
+        } else {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(xdg) = xdg_state_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("policy-guard").join("audit.jsonl"));
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(h)
+                .join(".local")
+                .join("state")
+                .join("policy-guard")
+                .join("audit.jsonl"),
+        );
+    }
+    None
+}
+
+fn format_audit_jsonl(
+    ts_unix: u64,
+    decision: &str,
+    allowed: bool,
+    action: &str,
+    missing_facts: &[String],
+    latency_ms: f64,
+    lean_latency_ms: f64,
+) -> String {
+    let missing_json = missing_facts
+        .iter()
+        .map(|s| format!("\"{}\"", escape_json(s)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"ts_unix\":{ts_unix},\"source\":\"policy-guard\",\"decision\":\"{}\",\"allowed\":{allowed},\"action\":\"{}\",\"missing_facts\":[{missing_json}],\"latency_ms\":{latency_ms:.3},\"lean_latency_ms\":{lean_latency_ms:.3}}}",
+        escape_json(decision),
+        escape_json(action),
+    )
+}
+
+fn append_audit_line(path: &Path, line: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let opened = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path);
+    if let Ok(mut file) = opened {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn record_audit_event(
+    decision: &str,
+    allowed: bool,
+    action: &str,
+    missing_facts: &[String],
+    latency_ms: f64,
+    lean_latency_ms: f64,
+) {
+    let explicit = env::var("POLICY_GUARD_AUDIT_LOG").ok();
+    let xdg = env::var("XDG_STATE_HOME").ok();
+    let home = env::var("HOME").ok();
+    let Some(path) =
+        resolve_audit_log_path_from(explicit.as_deref(), xdg.as_deref(), home.as_deref())
+    else {
+        return;
+    };
+    let ts_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format_audit_jsonl(
+        ts_unix,
+        decision,
+        allowed,
+        action,
+        missing_facts,
+        latency_ms,
+        lean_latency_ms,
+    );
+    append_audit_line(&path, &line);
 }
 
 fn main() -> ExitCode {
@@ -1526,5 +1639,50 @@ mod tests {
         assert!(!marker.exists(), "repo-controlled diff helper must not run");
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn audit_log_path_resolution_respects_opt_out_and_xdg() {
+        assert_eq!(
+            resolve_audit_log_path_from(Some("off"), Some("/xdg"), Some("/home/u")),
+            None
+        );
+        assert_eq!(
+            resolve_audit_log_path_from(Some("0"), None, Some("/home/u")),
+            None
+        );
+        assert_eq!(
+            resolve_audit_log_path_from(Some("/tmp/custom.jsonl"), Some("/xdg"), Some("/home/u")),
+            Some(PathBuf::from("/tmp/custom.jsonl"))
+        );
+        assert_eq!(
+            resolve_audit_log_path_from(None, Some("/xdg"), Some("/home/u")),
+            Some(PathBuf::from("/xdg/policy-guard/audit.jsonl"))
+        );
+        assert_eq!(
+            resolve_audit_log_path_from(None, None, Some("/home/u")),
+            Some(PathBuf::from("/home/u/.local/state/policy-guard/audit.jsonl"))
+        );
+        assert_eq!(resolve_audit_log_path_from(None, None, None), None);
+    }
+
+    #[test]
+    fn audit_log_jsonl_is_redacted_and_appends() {
+        let missing = vec!["humanApproved".to_string()];
+        let line = format_audit_jsonl(1700000000, "force_ask", false, "deploy", &missing, 12.345, 4.5);
+        assert!(line.contains("\"source\":\"policy-guard\""));
+        assert!(line.contains("\"decision\":\"force_ask\""));
+        assert!(line.contains("\"action\":\"deploy\""));
+        assert!(line.contains("\"missing_facts\":[\"humanApproved\"]"));
+        assert!(!line.contains("notes"));
+        assert!(!line.contains("secret"));
+
+        let tmp = env::temp_dir().join(format!("pg-audit-test-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        append_audit_line(&tmp, &line);
+        append_audit_line(&tmp, &line);
+        let content = fs::read_to_string(&tmp).expect("read temp audit log");
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(content.lines().count(), 2);
     }
 }

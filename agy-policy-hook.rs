@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq)]
 enum JsonVal {
@@ -3872,16 +3872,155 @@ fn process_hook_input(stdin_json: &str) -> HookDecision {
     evaluate_cmdline(cmdline, &cwd, 0)
 }
 
+
+fn resolve_audit_log_path_from(
+    explicit: Option<&str>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            // Fall through to default path when explicitly empty.
+        } else if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "none" | "false"
+        ) {
+            return None;
+        } else {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(xdg) = xdg_state_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("policy-guard").join("audit.jsonl"));
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(h)
+                .join(".local")
+                .join("state")
+                .join("policy-guard")
+                .join("audit.jsonl"),
+        );
+    }
+    None
+}
+
+fn decision_kind_str(kind: DecisionKind) -> &'static str {
+    match kind {
+        DecisionKind::Allow => "allow",
+        DecisionKind::ForceAsk => "force_ask",
+        DecisionKind::Deny => "deny",
+    }
+}
+
+fn classify_reason_kind(dec: &HookDecision) -> &'static str {
+    if dec.kind == DecisionKind::Allow {
+        return "allow";
+    }
+    let r = dec.reason.as_str();
+    if r.contains("failed to read hook stdin") {
+        "stdin_read_error"
+    } else if r.contains("empty hook input") {
+        "empty_input"
+    } else if r.contains("invalid hook JSON input") {
+        "malformed_json"
+    } else if r.contains("missing CommandLine") {
+        "missing_command_line"
+    } else if r.contains("publicPushSanitization") || r.contains("public push") {
+        "public_push_sanitization"
+    } else if r.contains("betterleaks") {
+        "secret_scan"
+    } else if r.contains("forcePush") {
+        "force_push"
+    } else if r.contains("historyRewrite") {
+        "history_rewrite"
+    } else if r.contains("destructiveDelete") {
+        "destructive_delete"
+    } else if r.contains("externalPublish") {
+        "external_publish"
+    } else if r.contains("secretExport") {
+        "secret_export"
+    } else if r.contains("paidAction") {
+        "paid_action"
+    } else if r.contains("mcpAdd") {
+        "mcp_add"
+    } else if r.contains("prApproveOrMerge") {
+        "pr_approve_or_merge"
+    } else if r.contains("commitPush") {
+        "commit_push"
+    } else if r.contains("deploy") {
+        "deploy"
+    } else if r.contains("NUL") || r.contains("U+0000") {
+        "nul_byte"
+    } else if r.contains("Bidi") {
+        "bidi_control"
+    } else if r.contains("不可視文字") || r.contains("ホモグリフ") {
+        "invisible_or_homoglyph"
+    } else if r.contains("ネスト深度") {
+        "shell_nesting_limit"
+    } else if r.contains("git リポジトリ") {
+        "git_repo_resolution"
+    } else {
+        "other"
+    }
+}
+
+fn format_audit_jsonl(ts_unix: u64, dec: &HookDecision) -> String {
+    let decision = decision_kind_str(dec.kind);
+    let reason_kind = classify_reason_kind(dec);
+    format!(
+        "{{\"ts_unix\":{ts_unix},\"source\":\"agy-policy-hook\",\"decision\":\"{decision}\",\"reason_kind\":\"{reason_kind}\"}}"
+    )
+}
+
+fn append_audit_line(path: &Path, line: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn record_audit_event(dec: &HookDecision) {
+    let explicit = env::var("POLICY_GUARD_AUDIT_LOG").ok();
+    let xdg = env::var("XDG_STATE_HOME").ok();
+    let home = env::var("HOME").ok();
+    let Some(path) =
+        resolve_audit_log_path_from(explicit.as_deref(), xdg.as_deref(), home.as_deref())
+    else {
+        return;
+    };
+    let ts_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format_audit_jsonl(ts_unix, dec);
+    append_audit_line(&path, &line);
+}
+
 fn main() -> ExitCode {
     let mut input = String::new();
     if io::stdin().read_to_string(&mut input).is_err() {
         let dec = HookDecision::force_ask(
             "[policy-guard/Lean4] failed to read hook stdin (fail-closed)",
         );
+        record_audit_event(&dec);
         println!("{}", dec.to_json());
         return ExitCode::SUCCESS;
     }
     let dec = process_hook_input(&input);
+    record_audit_event(&dec);
     println!("{}", dec.to_json());
     ExitCode::SUCCESS
 }
@@ -5811,5 +5950,44 @@ mod tests {
         let with_bidi = evaluate_cmdline("rm -rf / # \u{202e}", cwd, 0);
         assert!(with_bidi.kind >= base_dec.kind);
         assert_eq!(with_bidi.kind, base_dec.kind);
+    }
+
+    #[test]
+    fn audit_log_classifies_reason_and_redacts_raw_text() {
+        let secret_reason = "[policy-guard/Lean4] 【確認要】forcePush: token=sk_live_should_not_leak";
+        let dec = HookDecision::force_ask(secret_reason);
+        let line = format_audit_jsonl(1700000000, &dec);
+        assert!(line.contains("\"source\":\"agy-policy-hook\""));
+        assert!(line.contains("\"decision\":\"force_ask\""));
+        assert!(line.contains("\"reason_kind\":\"force_push\""));
+        assert!(!line.contains("sk_live_should_not_leak"));
+        assert!(!line.contains("token="));
+
+        let allow_line = format_audit_jsonl(1700000000, &HookDecision::allow());
+        assert!(allow_line.contains("\"decision\":\"allow\""));
+        assert!(allow_line.contains("\"reason_kind\":\"allow\""));
+
+        let bad_json = HookDecision::force_ask("[policy-guard/Lean4] invalid hook JSON input (fail-closed)");
+        assert_eq!(classify_reason_kind(&bad_json), "malformed_json");
+    }
+
+    #[test]
+    fn audit_log_path_and_append_work() {
+        assert_eq!(
+            resolve_audit_log_path_from(Some("off"), Some("/xdg"), Some("/home/u")),
+            None
+        );
+        assert_eq!(
+            resolve_audit_log_path_from(None, Some("/xdg"), Some("/home/u")),
+            Some(PathBuf::from("/xdg/policy-guard/audit.jsonl"))
+        );
+        let tmp = env::temp_dir().join(format!("agy-audit-test-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let line = format_audit_jsonl(1700000000, &HookDecision::allow());
+        append_audit_line(&tmp, &line);
+        append_audit_line(&tmp, &line);
+        let content = fs::read_to_string(&tmp).expect("read temp audit log");
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(content.lines().count(), 2);
     }
 }
