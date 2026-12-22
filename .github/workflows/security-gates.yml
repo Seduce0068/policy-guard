@@ -20,7 +20,7 @@ concurrency:
 jobs:
   diff-gates:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
-    uses: Seduce0068/workflows/.github/workflows/security-gates.yml@af1cd56925f3e9ab13f089aeb163035523cd3f77
+    uses: Seduce0068/workflows/.github/workflows/security-gates.yml@ebbd5615178288be31bd05eeee7e087804ca999e
     with:
       mode: diff
     secrets:
@@ -28,7 +28,7 @@ jobs:
 
   full-history-audit:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/'))
-    uses: Seduce0068/workflows/.github/workflows/security-gates.yml@af1cd56925f3e9ab13f089aeb163035523cd3f77
+    uses: Seduce0068/workflows/.github/workflows/security-gates.yml@ebbd5615178288be31bd05eeee7e087804ca999e
     with:
       mode: full
     secrets:
