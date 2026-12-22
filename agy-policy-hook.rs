@@ -2728,7 +2728,7 @@ fn check_git_commit_secrets_with(
         }
     };
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-        return Some(HookDecision::force_ask(
+        return Some(HookDecision::deny(
             "[policy-guard/Lean4] git work tree を確認できません; ステージ済みシークレット検査が不能です (fail-closed)",
         ));
     }
@@ -2867,7 +2867,7 @@ fn check_public_push_sanitization_with(
         }
     };
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-        return Some(HookDecision::force_ask(
+        return Some(HookDecision::deny(
             "[policy-guard/Lean4] git work tree を確認できません; public push サニタイズ検査が不能です (fail-closed)",
         ));
     }
@@ -4440,7 +4440,7 @@ mod tests {
     fn commit_secret_scan_rejects_non_git_path() {
         let dir = make_temp_dir("not-git");
         let dec = check_git_commit_secrets_with(&dir, None, false).expect("must be fail-closed");
-        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert_eq!(dec.kind, DecisionKind::Deny);
         let _ = fs::remove_dir_all(&dir);
     }
 
