@@ -110,6 +110,17 @@ When syncing formal models or harness checks with product code changes:
 - Enforce 4-phase separation (`derivation` → `preparation` → `fixing` → `final check`): never self-certify fixes inside the fixing phase or invent ad-hoc gates unrelated to the invariant.
 - Separate read-only inspection from harmful side-effect stops (`externalPublish`, `destructiveDelete`, secret exfiltration), and require provenance checks when persisting external content into memory or policy state.
 
+## Audit Log (Redacted JSONL)
+
+Both `policy-guard` and `agy-policy-hook` emit best-effort, redacted, append-only JSONL audit records so detection categories and trends can be audited without recording sensitive payloads.
+
+- **Default path**: `$XDG_STATE_HOME/policy-guard/audit.jsonl`, falling back to `$HOME/.local/state/policy-guard/audit.jsonl` (file mode `0600` on Unix).
+- **Override / opt-out**: Set `POLICY_GUARD_AUDIT_LOG=/path/to/audit.jsonl` to override, or `POLICY_GUARD_AUDIT_LOG=off` (`0`, `none`, `false`) to disable.
+- **Redaction guarantee**: Raw command lines, working directories, repository names, notes, secrets, and free-text reasons are never written.
+  - `policy-guard` fields: `ts_unix`, `source`, `decision`, `allowed`, `action`, `missing_facts`, `latency_ms`, `lean_latency_ms`.
+  - `agy-policy-hook` fields: `ts_unix`, `source`, `decision`, `reason_kind` (bounded category tag such as `force_push`, `secret_scan`, `public_push_sanitization`, `malformed_json`, `allow`).
+- **Fail-safe**: Audit write errors are silently ignored and never alter policy decisions or exit codes.
+
 ## License
 
 `AGPL-3.0-or-later` (see [LICENSE](LICENSE)). This repository's own code is made available under that license; `--recoverable` is a caller assertion, not a proof performed by `policy-guard` itself.
