@@ -1195,13 +1195,25 @@ fn append_audit_line(path: &Path, line: &str) {
     {
         let _ = fs::create_dir_all(parent);
     }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => return,
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
     let opened = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .open(path);
     if let Ok(mut file) = opened {
-        let _ = writeln!(file, "{line}");
+        if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
+            return;
+        }
+        let mut buf = String::with_capacity(line.len() + 1);
+        buf.push_str(line);
+        buf.push('\n');
+        let _ = file.write_all(buf.as_bytes());
     }
 }
 
