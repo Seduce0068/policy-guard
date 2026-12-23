@@ -760,9 +760,18 @@ fn is_inert_heredoc_sink_cmd(base: &str) -> bool {
 }
 
 /// Parse quoted heredoc operators (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`) on a single
-/// shell header line. Returns `None` if the line contains an unquoted pipe (`|`), an unquoted
-/// heredoc delimiter, a malformed delimiter, or an interpreter/shell command (fail-closed).
+/// simple shell header line. Returns `None` (fail-closed) if the line contains any unquoted
+/// control/grouping/comment/substitution metacharacter (`|`, `;`, `&`, `(`, `)`, `{`, `}`,
+/// `` ` ``, `#`), ANSI-C quote (`$'`), trailing backslash continuation (`\`), unclosed quote,
+/// unquoted/malformed heredoc delimiter, wrapper prefix, or non-allowlisted command.
 fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
+    let trimmed_eol = line.trim_end_matches(['\r', '\n']);
+    if trimmed_eol.ends_with('\\') || trimmed_eol.contains("$'") {
+        // Reject backslash line continuations (e.g. `cat <<'EOF' \`) and ANSI-C quotes (`$'...'`)
+        // on heredoc header lines to prevent parser-differential body-skip bypasses.
+        return None;
+    }
+
     let chars: Vec<char> = line.chars().collect();
     let mut specs = Vec::new();
     let mut in_single = false;
@@ -796,14 +805,11 @@ fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
             i += 1;
             continue;
         }
-        if c == '#' && (i == 0 || matches!(chars[i - 1], ' ' | '\t' | ';' | '&' | '|' | '(')) {
-            break;
-        }
-        if c == '|'
-            || ((c == '>' || c == '<') && i + 1 < chars.len() && chars[i + 1] == '(')
+        if matches!(c, '|' | ';' | '&' | '(' | ')' | '{' | '}' | '`' | '#')
+            || (c == '$' && i + 1 < chars.len() && chars[i + 1] == '(')
         {
-            // Piped heredocs (`cat <<'EOF' | sh`) and process substitutions (`cat > >(bash)`)
-            // can feed an interpreter: fail-closed.
+            // Reject pipes, compound operators, subshells/groups, process/command substitutions,
+            // and inline comments on heredoc header lines (fail-closed).
             return None;
         }
         if c == '<' && i + 1 < chars.len() && chars[i + 1] == '<' {
@@ -890,7 +896,7 @@ fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
         i += 1;
     }
 
-    if specs.is_empty() || specs.iter().any(|s| !s.quoted) {
+    if in_single || in_double || specs.is_empty() || specs.iter().any(|s| !s.quoted) {
         return None;
     }
 
@@ -912,6 +918,37 @@ fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
     Some(specs)
 }
 
+/// Track unquoted line-level shell quote/continuation state across lines so a heredoc operator
+/// inside a multi-line quoted string or backslash continuation is never misparsed as a header.
+fn advance_line_quote_state(line: &str, in_single: &mut bool, in_double: &mut bool) -> bool {
+    let chars: Vec<char> = line.trim_end_matches(['\r', '\n']).chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if *in_single {
+            if c == '\'' {
+                *in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            if i + 1 == chars.len() {
+                return true; // trailing line continuation
+            }
+            i += 2;
+            continue;
+        }
+        if !*in_double && c == '\'' {
+            *in_single = true;
+        } else if c == '"' {
+            *in_double = !*in_double;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Strip quoted heredoc bodies attached to allowlisted non-executing data-sink commands
 /// (e.g. `cat > note.md <<'EOF'`) so literal Markdown backticks like `` `git reset --hard` ``
 /// do not trigger false-positive command-substitution or segment matches.
@@ -922,11 +959,20 @@ fn strip_inert_quoted_heredoc_bodies(cmd: &str) -> String {
     let lines: Vec<&str> = cmd.split_inclusive('\n').collect();
     let mut out = String::with_capacity(cmd.len());
     let mut idx = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_continued = false;
 
     while idx < lines.len() {
         let line = lines[idx];
         out.push_str(line);
         idx += 1;
+
+        let eligible = !in_single && !in_double && !prev_continued;
+        prev_continued = advance_line_quote_state(line, &mut in_single, &mut in_double);
+        if !eligible || in_single || in_double || prev_continued {
+            continue;
+        }
 
         if let Some(specs) = parse_inert_quoted_heredocs_on_line(line) {
             let mut probe = idx;
@@ -6321,7 +6367,7 @@ mod tests {
         let bash_heredoc = "bash <<'EOF'\nrm -rf ./important\nEOF\n";
         assert_eq!(evaluate_cmdline(bash_heredoc, cwd, 0).kind, DecisionKind::ForceAsk);
 
-        // Compound/wrapper/process-substitution bypass attempts must remain ForceAsk.
+        // Compound/wrapper/process-sub/continuation/grouping/ANSI-C bypasses must remain ForceAsk.
         for bypass in [
             "cat /dev/null; env bash <<'EOF'\nrm -rf ./important\nEOF\n",
             "cat /dev/null; command bash <<'EOF'\nrm -rf ./important\nEOF\n",
@@ -6329,6 +6375,11 @@ mod tests {
             "cat /dev/null; nohup bash <<'EOF'\nrm -rf ./important\nEOF\n",
             "cat > >(bash) <<'EOF'\nrm -rf ./important\nEOF\n",
             "env cat > /tmp/x <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat <<'EOF' \\\n; bash <<'EOF'\nbody1\nEOF\nrm -rf ./important\nEOF\n",
+            "(cat <<'EOF')#comment\nrm -rf ./important\nEOF\n",
+            "{ cat <<'EOF'; }\nrm -rf ./important\nEOF\n",
+            "cat $'foo\\' <<\\'EOF\\''\nrm -rf ./important\nEOF\n",
+            "echo \"start\ncat <<'EOF'\n\"\nrm -rf ./important\nEOF\n",
         ] {
             assert_eq!(evaluate_cmdline(bypass, cwd, 0).kind, DecisionKind::ForceAsk, "bypass: {bypass}");
         }
