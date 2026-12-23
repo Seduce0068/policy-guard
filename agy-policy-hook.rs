@@ -799,7 +799,11 @@ fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
         if c == '#' && (i == 0 || matches!(chars[i - 1], ' ' | '\t' | ';' | '&' | '|' | '(')) {
             break;
         }
-        if c == '|' {
+        if c == '|'
+            || ((c == '>' || c == '<') && i + 1 < chars.len() && chars[i + 1] == '(')
+        {
+            // Piped heredocs (`cat <<'EOF' | sh`) and process substitutions (`cat > >(bash)`)
+            // can feed an interpreter: fail-closed.
             return None;
         }
         if c == '<' && i + 1 < chars.len() && chars[i + 1] == '<' {
@@ -891,44 +895,18 @@ fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
     }
 
     let segs = split_shell_segments(line);
-    if segs.is_empty() {
+    if segs.len() != 1 {
+        // Require a single unambiguous command on the heredoc header line so compound lines
+        // like `cat /dev/null; env bash <<'EOF'` cannot smuggle an interpreter: fail-closed.
         return None;
     }
-    let has_safe_sink = segs.iter().any(|seg| {
-        seg.tokens
-            .first()
-            .is_some_and(|t| is_inert_heredoc_sink_cmd(basename(t)))
-    });
-    let has_unsafe_wrapper_or_shell = segs.iter().any(|seg| {
-        seg.tokens.first().is_some_and(|t| {
-            matches!(
-                basename(t),
-                "sh" | "bash"
-                    | "dash"
-                    | "zsh"
-                    | "ash"
-                    | "ksh"
-                    | "mksh"
-                    | "fish"
-                    | "eval"
-                    | "source"
-                    | "."
-                    | "exec"
-                    | "xargs"
-                    | "python"
-                    | "python3"
-                    | "node"
-                    | "ruby"
-                    | "perl"
-                    | "php"
-                    | "lua"
-                    | "pwsh"
-                    | "sudo"
-                    | "su"
-            )
-        })
-    });
-    if !has_safe_sink || has_unsafe_wrapper_or_shell {
+    let seg = &segs[0];
+    let stripped = strip_command_prefixes(&seg.tokens);
+    if stripped.is_empty() || stripped.len() != seg.tokens.len() {
+        // Reject wrapper prefixes (`env`, `command`, `timeout`, `nohup`, `sudo`, etc.).
+        return None;
+    }
+    if !is_inert_heredoc_sink_cmd(basename(&stripped[0])) {
         return None;
     }
     Some(specs)
@@ -6342,6 +6320,18 @@ mod tests {
         // Interpreter heredoc (`bash <<'EOF'`) must remain ForceAsk.
         let bash_heredoc = "bash <<'EOF'\nrm -rf ./important\nEOF\n";
         assert_eq!(evaluate_cmdline(bash_heredoc, cwd, 0).kind, DecisionKind::ForceAsk);
+
+        // Compound/wrapper/process-substitution bypass attempts must remain ForceAsk.
+        for bypass in [
+            "cat /dev/null; env bash <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat /dev/null; command bash <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat /dev/null; timeout 5 bash <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat /dev/null; nohup bash <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat > >(bash) <<'EOF'\nrm -rf ./important\nEOF\n",
+            "env cat > /tmp/x <<'EOF'\nrm -rf ./important\nEOF\n",
+        ] {
+            assert_eq!(evaluate_cmdline(bypass, cwd, 0).kind, DecisionKind::ForceAsk, "bypass: {bypass}");
+        }
 
         // Piped heredoc (`cat <<'EOF' | sh`) must remain ForceAsk.
         let piped_heredoc = "cat <<'EOF' | sh\nrm -rf ./important\nEOF\n";
