@@ -766,9 +766,9 @@ fn is_inert_heredoc_sink_cmd(base: &str) -> bool {
 /// unquoted/malformed heredoc delimiter, wrapper prefix, or non-allowlisted command.
 fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
     let trimmed_eol = line.trim_end_matches(['\r', '\n']);
-    if trimmed_eol.ends_with('\\') || trimmed_eol.contains("$'") {
-        // Reject backslash line continuations (e.g. `cat <<'EOF' \`) and ANSI-C quotes (`$'...'`)
-        // on heredoc header lines to prevent parser-differential body-skip bypasses.
+    if trimmed_eol.ends_with('\\') || trimmed_eol.contains("$'") || trimmed_eol.contains("$\"") {
+        // Reject backslash line continuations, ANSI-C quotes (`$'...'`), and Bash locale
+        // quotes (`$"..."`) on heredoc header lines to prevent parser-differential bypasses.
         return None;
     }
 
@@ -883,7 +883,11 @@ fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
                 delimiter.push(dc);
                 i += 1;
             }
-            if d_single || d_double || delimiter.is_empty() {
+            if d_single
+                || d_double
+                || delimiter.is_empty()
+                || !delimiter.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
                 return None;
             }
             specs.push(HeredocSpec {
@@ -6380,6 +6384,7 @@ mod tests {
             "{ cat <<'EOF'; }\nrm -rf ./important\nEOF\n",
             "cat $'foo\\' <<\\'EOF\\''\nrm -rf ./important\nEOF\n",
             "echo \"start\ncat <<'EOF'\n\"\nrm -rf ./important\nEOF\n",
+            "cat > /tmp/x <<$\"EOF\"\nhello\nEOF\nrm -rf ./important\n$EOF\n",
         ] {
             assert_eq!(evaluate_cmdline(bypass, cwd, 0).kind, DecisionKind::ForceAsk, "bypass: {bypass}");
         }
