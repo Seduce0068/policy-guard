@@ -730,6 +730,285 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
     segments
 }
 
+struct HeredocSpec {
+    delimiter: String,
+    strip_tabs: bool,
+    quoted: bool,
+}
+
+fn is_inert_heredoc_sink_cmd(base: &str) -> bool {
+    matches!(
+        base,
+        "cat"
+            | "tee"
+            | "gh"
+            | "git"
+            | "head"
+            | "tail"
+            | "grep"
+            | "rg"
+            | "wc"
+            | "sort"
+            | "diff"
+            | "tr"
+            | "cut"
+            | "jq"
+            | "base64"
+            | "sha256sum"
+            | "md5sum"
+    )
+}
+
+/// Parse quoted heredoc operators (`<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`) on a single
+/// simple shell header line. Returns `None` (fail-closed) if the line contains any unquoted
+/// control/grouping/comment/substitution metacharacter (`|`, `;`, `&`, `(`, `)`, `{`, `}`,
+/// `` ` ``, `#`), ANSI-C quote (`$'`), trailing backslash continuation (`\`), unclosed quote,
+/// unquoted/malformed heredoc delimiter, wrapper prefix, or non-allowlisted command.
+fn parse_inert_quoted_heredocs_on_line(line: &str) -> Option<Vec<HeredocSpec>> {
+    let trimmed_eol = line.trim_end_matches(['\r', '\n']);
+    if trimmed_eol.ends_with('\\') || trimmed_eol.contains("$'") || trimmed_eol.contains("$\"") {
+        // Reject backslash line continuations, ANSI-C quotes (`$'...'`), and Bash locale
+        // quotes (`$"..."`) on heredoc header lines to prevent parser-differential bypasses.
+        return None;
+    }
+
+    let chars: Vec<char> = line.chars().collect();
+    let mut specs = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            i += if i + 1 < chars.len() { 2 } else { 1 };
+            continue;
+        }
+        if !in_double && c == '\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            i += 1;
+            continue;
+        }
+        if matches!(c, '|' | ';' | '&' | '(' | ')' | '{' | '}' | '`' | '#')
+            || (c == '$' && i + 1 < chars.len() && chars[i + 1] == '(')
+        {
+            // Reject pipes, compound operators, subshells/groups, process/command substitutions,
+            // and inline comments on heredoc header lines (fail-closed).
+            return None;
+        }
+        if c == '<' && i + 1 < chars.len() && chars[i + 1] == '<' {
+            if i + 2 < chars.len() && chars[i + 2] == '<' {
+                i += 3;
+                continue;
+            }
+            i += 2;
+            let mut strip_tabs = false;
+            if i < chars.len() && chars[i] == '-' {
+                strip_tabs = true;
+                i += 1;
+            }
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            let mut delimiter = String::new();
+            let mut quoted = false;
+            let mut d_single = false;
+            let mut d_double = false;
+            while i < chars.len() {
+                let dc = chars[i];
+                if d_single {
+                    if dc == '\'' {
+                        d_single = false;
+                    } else {
+                        delimiter.push(dc);
+                    }
+                    i += 1;
+                    continue;
+                }
+                if d_double {
+                    if dc == '"' {
+                        d_double = false;
+                        i += 1;
+                        continue;
+                    }
+                    if dc == '\\' && i + 1 < chars.len() {
+                        delimiter.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    delimiter.push(dc);
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    dc,
+                    ' ' | '\t' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '#' | '\r' | '\n'
+                ) {
+                    break;
+                }
+                if dc == '\'' {
+                    quoted = true;
+                    d_single = true;
+                    i += 1;
+                    continue;
+                }
+                if dc == '"' {
+                    quoted = true;
+                    d_double = true;
+                    i += 1;
+                    continue;
+                }
+                if dc == '\\' && i + 1 < chars.len() {
+                    quoted = true;
+                    delimiter.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                delimiter.push(dc);
+                i += 1;
+            }
+            if d_single
+                || d_double
+                || delimiter.is_empty()
+                || !delimiter.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return None;
+            }
+            specs.push(HeredocSpec {
+                delimiter,
+                strip_tabs,
+                quoted,
+            });
+            continue;
+        }
+        i += 1;
+    }
+
+    if in_single || in_double || specs.is_empty() || specs.iter().any(|s| !s.quoted) {
+        return None;
+    }
+
+    let segs = split_shell_segments(line);
+    if segs.len() != 1 {
+        // Require a single unambiguous command on the heredoc header line so compound lines
+        // like `cat /dev/null; env bash <<'EOF'` cannot smuggle an interpreter: fail-closed.
+        return None;
+    }
+    let seg = &segs[0];
+    let stripped = strip_command_prefixes(&seg.tokens);
+    if stripped.is_empty() || stripped.len() != seg.tokens.len() {
+        // Reject wrapper prefixes (`env`, `command`, `timeout`, `nohup`, `sudo`, etc.).
+        return None;
+    }
+    if !is_inert_heredoc_sink_cmd(basename(&stripped[0])) {
+        return None;
+    }
+    Some(specs)
+}
+
+/// Track unquoted line-level shell quote/continuation state across lines so a heredoc operator
+/// inside a multi-line quoted string or backslash continuation is never misparsed as a header.
+fn advance_line_quote_state(line: &str, in_single: &mut bool, in_double: &mut bool) -> bool {
+    let chars: Vec<char> = line.trim_end_matches(['\r', '\n']).chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if *in_single {
+            if c == '\'' {
+                *in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            if i + 1 == chars.len() {
+                return true; // trailing line continuation
+            }
+            i += 2;
+            continue;
+        }
+        if !*in_double && c == '\'' {
+            *in_single = true;
+        } else if c == '"' {
+            *in_double = !*in_double;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strip quoted heredoc bodies attached to allowlisted non-executing data-sink commands
+/// (e.g. `cat > note.md <<'EOF'`) so literal Markdown backticks like `` `git reset --hard` ``
+/// do not trigger false-positive command-substitution or segment matches.
+fn strip_inert_quoted_heredoc_bodies(cmd: &str) -> String {
+    if !cmd.contains("<<") || !cmd.contains('\n') {
+        return cmd.to_string();
+    }
+    let lines: Vec<&str> = cmd.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(cmd.len());
+    let mut idx = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_continued = false;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        out.push_str(line);
+        idx += 1;
+
+        let eligible = !in_single && !in_double && !prev_continued;
+        prev_continued = advance_line_quote_state(line, &mut in_single, &mut in_double);
+        if !eligible || in_single || in_double || prev_continued {
+            continue;
+        }
+
+        if let Some(specs) = parse_inert_quoted_heredocs_on_line(line) {
+            let mut probe = idx;
+            let mut all_closed = true;
+            for spec in &specs {
+                let mut found = false;
+                while probe < lines.len() {
+                    let candidate = lines[probe].trim_end_matches(['\r', '\n']);
+                    let normalized = if spec.strip_tabs {
+                        candidate.trim_start_matches('\t')
+                    } else {
+                        candidate
+                    };
+                    probe += 1;
+                    if normalized == spec.delimiter {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    all_closed = false;
+                    break;
+                }
+            }
+            if all_closed {
+                idx = probe;
+            }
+        }
+    }
+    out
+}
+
 /// Extract inner command strings from POSIX command substitutions (`$(...)` and `` `...` ``),
 /// respecting single quotes (literal) and backslash escapes while scanning inside double quotes.
 fn extract_command_substitutions(cmd: &str) -> Vec<String> {
@@ -3538,7 +3817,8 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
     }
     let mut current_cwd = initial_cwd.to_path_buf();
 
-    for sub_cmd in extract_command_substitutions(cmd_line) {
+    let eval_line = strip_inert_quoted_heredoc_bodies(cmd_line);
+    for sub_cmd in extract_command_substitutions(&eval_line) {
         let sub_dec = evaluate_nested(&sub_cmd, &current_cwd, depth);
         if sub_dec.kind > best.kind {
             best = sub_dec;
@@ -3548,7 +3828,7 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
         }
     }
 
-    for seg in split_shell_segments(cmd_line) {
+    for seg in split_shell_segments(&eval_line) {
         if !seg.redirect_targets.is_empty() {
             if seg.redirect_targets.iter().any(|t| t.contains('\0')) {
                 let r_dec = HookDecision::force_ask(
@@ -6061,5 +6341,70 @@ mod tests {
         // Literal non-/tmp paths keep ForceAsk for human confirmation.
         let literal_outside = evaluate_cmdline("rm -rf ./important", cwd, 0);
         assert_eq!(literal_outside.kind, DecisionKind::ForceAsk);
+    }
+
+    #[test]
+    fn inert_quoted_heredoc_skips_literal_backticks_while_keeping_exec_guards() {
+        let cwd = Path::new("/tmp");
+
+        // Quoted heredoc writing Markdown notes with backticks must NOT false-positive.
+        let pr_note_cmd = concat!(
+            "cat > /tmp/pr-note.md <<'EOF'\n",
+            "## 概要\n",
+            "`git reset --hard` や `git clean -fd` や `rm -rf /` の説明\n",
+            "EOF\n",
+            "gh pr create -R Seduce0068/policy-guard --title test --body-file /tmp/pr-note.md 2>&1 | tail -3\n",
+        );
+        assert_eq!(evaluate_cmdline(pr_note_cmd, cwd, 0).kind, DecisionKind::Allow);
+
+        // Tab-stripped quoted heredoc (`<<-'EOF'`) also allowed for inert data sink.
+        let tab_heredoc = "cat > /tmp/note.md <<-'EOF'\n\t`git reset --hard`\n\tEOF\n";
+        assert_eq!(evaluate_cmdline(tab_heredoc, cwd, 0).kind, DecisionKind::Allow);
+
+        // Unquoted heredoc (`<<EOF`) DOES execute command substitutions: must remain ForceAsk.
+        let unquoted_bt = "cat > /tmp/x <<EOF\n`git reset --hard`\nEOF\n";
+        assert_eq!(evaluate_cmdline(unquoted_bt, cwd, 0).kind, DecisionKind::ForceAsk);
+        let unquoted_sub = "cat > /tmp/x <<EOF\n$(rm -rf ./important)\nEOF\n";
+        assert_eq!(evaluate_cmdline(unquoted_sub, cwd, 0).kind, DecisionKind::ForceAsk);
+
+        // Interpreter heredoc (`bash <<'EOF'`) must remain ForceAsk.
+        let bash_heredoc = "bash <<'EOF'\nrm -rf ./important\nEOF\n";
+        assert_eq!(evaluate_cmdline(bash_heredoc, cwd, 0).kind, DecisionKind::ForceAsk);
+
+        // Compound/wrapper/process-sub/continuation/grouping/ANSI-C bypasses must remain ForceAsk.
+        for bypass in [
+            "cat /dev/null; env bash <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat /dev/null; command bash <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat /dev/null; timeout 5 bash <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat /dev/null; nohup bash <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat > >(bash) <<'EOF'\nrm -rf ./important\nEOF\n",
+            "env cat > /tmp/x <<'EOF'\nrm -rf ./important\nEOF\n",
+            "cat <<'EOF' \\\n; bash <<'EOF'\nbody1\nEOF\nrm -rf ./important\nEOF\n",
+            "(cat <<'EOF')#comment\nrm -rf ./important\nEOF\n",
+            "{ cat <<'EOF'; }\nrm -rf ./important\nEOF\n",
+            "cat $'foo\\' <<\\'EOF\\''\nrm -rf ./important\nEOF\n",
+            "echo \"start\ncat <<'EOF'\n\"\nrm -rf ./important\nEOF\n",
+            "cat > /tmp/x <<$\"EOF\"\nhello\nEOF\nrm -rf ./important\n$EOF\n",
+        ] {
+            assert_eq!(evaluate_cmdline(bypass, cwd, 0).kind, DecisionKind::ForceAsk, "bypass: {bypass}");
+        }
+
+        // Piped heredoc (`cat <<'EOF' | sh`) must remain ForceAsk.
+        let piped_heredoc = "cat <<'EOF' | sh\nrm -rf ./important\nEOF\n";
+        assert_eq!(evaluate_cmdline(piped_heredoc, cwd, 0).kind, DecisionKind::ForceAsk);
+
+        // Dangerous command on header line or after closing delimiter must remain ForceAsk.
+        let header_danger = "cat > /tmp/x <<'EOF' && rm -rf ./important\nhello\nEOF\n";
+        assert_eq!(evaluate_cmdline(header_danger, cwd, 0).kind, DecisionKind::ForceAsk);
+        let after_danger = "cat > /tmp/x <<'EOF'\nhello\nEOF\nrm -rf ./important\n";
+        assert_eq!(evaluate_cmdline(after_danger, cwd, 0).kind, DecisionKind::ForceAsk);
+
+        // Unterminated heredoc must fail-closed.
+        let unterminated = "cat > /tmp/x <<'EOF'\n`git reset --hard`\n";
+        assert_eq!(evaluate_cmdline(unterminated, cwd, 0).kind, DecisionKind::ForceAsk);
+
+        // Bidi control character inside quoted heredoc is still caught on raw input.
+        let bidi_heredoc = "cat > /tmp/x <<'EOF'\nhello \u{202e} world\nEOF\n";
+        assert_eq!(evaluate_cmdline(bidi_heredoc, cwd, 0).kind, DecisionKind::ForceAsk);
     }
 }
