@@ -42,6 +42,9 @@ rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-ho
 
 # 3. Git hook syntax check (required whenever .githooks/* changes)
 bash -n .githooks/pre-commit .githooks/pre-push
+
+# 4. Hook end-to-end tests (required whenever .githooks/* or tests/pass2_e2e.rs changes)
+rustc --edition 2024 -D warnings --test tests/pass2_e2e.rs -o /tmp/pass2-e2e-test && /tmp/pass2-e2e-test
 ```
 
 ## Formal Verification Maintenance Discipline

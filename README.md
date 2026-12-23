@@ -53,6 +53,7 @@ tail -n +2 policy-guard.rs > /tmp/policy-guard.rs
 rustc --edition 2024 -D warnings --test /tmp/policy-guard.rs -o /tmp/policy-guard-test && /tmp/policy-guard-test
 rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test && /tmp/agy-policy-hook-test
 bash -n .githooks/pre-commit .githooks/pre-push
+rustc --edition 2024 -D warnings --test tests/pass2_e2e.rs -o /tmp/pass2-e2e-test && /tmp/pass2-e2e-test
 ```
 
 Expected `#print axioms` output is limited to the CI allowlist (`propext`,
