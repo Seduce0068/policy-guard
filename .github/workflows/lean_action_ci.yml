@@ -216,6 +216,11 @@ jobs:
           bash -n .githooks/pre-commit
           bash -n .githooks/pre-push
 
+      - name: Hook end-to-end tests (pass2_e2e)
+        run: |
+          set -euo pipefail
+          rustc --edition 2024 -D warnings --test tests/pass2_e2e.rs -o /tmp/pass2-e2e-test && /tmp/pass2-e2e-test
+
       - name: Compile & test std-only Rust binaries (edition 2024, deny warnings)
         run: |
           set -euo pipefail
