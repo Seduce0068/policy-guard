@@ -3092,9 +3092,9 @@ fn is_single_delete_target_recoverable(target: &str, cwd: &Path) -> bool {
     status.trim().is_empty()
 }
 
-fn is_destructive_delete_recoverable(tokens: &[String], cwd: &Path) -> bool {
+fn extract_rm_targets(tokens: &[String]) -> Vec<&str> {
     if tokens.is_empty() || basename(&tokens[0]) != "rm" {
-        return false;
+        return Vec::new();
     }
     let mut targets: Vec<&str> = Vec::new();
     let mut double_dash = false;
@@ -3108,6 +3108,17 @@ fn is_destructive_delete_recoverable(tokens: &[String], cwd: &Path) -> bool {
         }
         targets.push(a.as_str());
     }
+    targets
+}
+
+fn rm_has_unverifiable_expansion(tokens: &[String]) -> bool {
+    extract_rm_targets(tokens)
+        .iter()
+        .any(|t| t.contains('$') || t.contains('`'))
+}
+
+fn is_destructive_delete_recoverable(tokens: &[String], cwd: &Path) -> bool {
+    let targets = extract_rm_targets(tokens);
     if targets.is_empty() {
         return false;
     }
@@ -3755,18 +3766,24 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                     )
                 }
                 MatchedAction::DestructiveDelete => {
-                    let flags: &[&str] =
-                        if is_destructive_delete_recoverable(stripped, &current_cwd) {
-                            &["--recoverable"]
-                        } else {
-                            &[]
-                        };
-                    let ctx = if cmd_base == "rm" {
-                        "[policy-guard/Lean4] 【確認要】/tmp 外での破壊的削除（destructiveDelete）: 削除対象が復元不能になる可能性があります。対象パスを確認してから許可してください"
+                    if cmd_base == "rm" && rm_has_unverifiable_expansion(stripped) {
+                        HookDecision::deny(
+                            "[policy-guard/Lean4] 【拒否】変数展開・コマンド置換を含む rm -rf（destructiveDelete）は削除対象を静的に検証できません（fail-closed）。for ループや変数を避け、/tmp/ 配下の具体的なリテラルパスを直接指定して再実行してください（例: rm -rf -- /tmp/foo /tmp/bar）",
+                        )
                     } else {
-                        "[policy-guard/Lean4] 【確認要】破壊的削除・上書き操作（destructiveDelete）: 対象データが復元不能になる可能性があります。対象リソースを確認してから許可してください"
-                    };
-                    eval_lean_decision("destructiveDelete", flags, ctx)
+                        let flags: &[&str] =
+                            if is_destructive_delete_recoverable(stripped, &current_cwd) {
+                                &["--recoverable"]
+                            } else {
+                                &[]
+                            };
+                        let ctx = if cmd_base == "rm" {
+                            "[policy-guard/Lean4] 【確認要】/tmp 外での破壊的削除（destructiveDelete）: 削除対象が復元不能になる可能性があります。対象パスを確認してから許可してください"
+                        } else {
+                            "[policy-guard/Lean4] 【確認要】破壊的削除・上書き操作（destructiveDelete）: 対象データが復元不能になる可能性があります。対象リソースを確認してから許可してください"
+                        };
+                        eval_lean_decision("destructiveDelete", flags, ctx)
+                    }
                 }
                 MatchedAction::ExternalPublish => {
                     let ctx = if cmd_base == "gwscli" {
@@ -6012,5 +6029,37 @@ mod tests {
         let content = fs::read_to_string(&tmp).expect("read temp audit log");
         let _ = fs::remove_file(&tmp);
         assert_eq!(content.lines().count(), 2);
+    }
+
+    #[test]
+    fn variable_expanded_rm_rf_returns_deny_not_force_ask() {
+        let cwd = Path::new("/tmp");
+        let loop_cmd = r#"set -u; for d in /tmp/cargo-target-a /tmp/cargo-target-b; do if [ -d "$d" ]; then rm -rf -- "$d"; fi; done"#;
+        let dec = evaluate_cmdline(loop_cmd, cwd, 0);
+        assert_eq!(dec.kind, DecisionKind::Deny);
+        assert!(dec.reason.contains("destructiveDelete"));
+        assert!(dec.reason.contains("/tmp/"));
+        assert_eq!(classify_reason_kind(&dec), "destructive_delete");
+
+        let var_tmp = evaluate_cmdline("rm -rf /tmp/$DIR", cwd, 0);
+        assert_eq!(var_tmp.kind, DecisionKind::Deny);
+
+        let brace_var = evaluate_cmdline("rm -rf ${TARGET_DIR}", cwd, 0);
+        assert_eq!(brace_var.kind, DecisionKind::Deny);
+
+        let backtick = evaluate_cmdline("rm -rf `echo /tmp/foo`", cwd, 0);
+        assert_eq!(backtick.kind, DecisionKind::Deny);
+
+        // Literal /tmp paths remain allowed.
+        let literal_tmp = evaluate_cmdline(
+            "rm -rf -- /tmp/cargo-target-a /tmp/cargo-target-b",
+            cwd,
+            0,
+        );
+        assert_eq!(literal_tmp.kind, DecisionKind::Allow);
+
+        // Literal non-/tmp paths keep ForceAsk for human confirmation.
+        let literal_outside = evaluate_cmdline("rm -rf ./important", cwd, 0);
+        assert_eq!(literal_outside.kind, DecisionKind::ForceAsk);
     }
 }
