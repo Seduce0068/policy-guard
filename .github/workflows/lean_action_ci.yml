@@ -54,7 +54,21 @@ jobs:
               echo "::error::Forbidden axiom or Lean error detected in $checker."
               exit 1
             fi
-            unexpected="$(echo "$out" | grep 'depends on axioms:' | grep -Ev '^.+depends on axioms: \[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]$' || true)"
+            # Lean v4.37.1+ wraps long `#print axioms` lines with leading-space continuations;
+            # unfold continuation lines before auditing so wrapped axiom lists are validated intact.
+            unfolded="$(printf '%s\n' "$out" | awk '
+              /^[[:space:]]+/ && prev != "" {
+                sub(/^[[:space:]]+/, " ")
+                prev = prev $0
+                next
+              }
+              {
+                if (prev != "") print prev
+                prev = $0
+              }
+              END { if (prev != "") print prev }
+            ')"
+            unexpected="$(printf '%s\n' "$unfolded" | grep 'depends on axioms:' | grep -Ev '^.+depends on axioms: \[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]$' || true)"
             if [ -n "$unexpected" ]; then
               echo "::error::Unexpected axiom detected in $checker: $unexpected"
               exit 1
