@@ -63,6 +63,40 @@ jobs:
           audit_axioms PolicyGuard.lean CheckAxioms.lean "PolicyGuard."
           audit_axioms PolicyGuardProperties.lean CheckPropertiesAxioms.lean "PolicyGuard.Properties."
 
+      - name: Able-to-Fail Lean Mutation Check
+        run: |
+          set -euo pipefail
+          # Prove key guard theorems actually fail when critical policy guards are weakened/removed.
+          check_mutant_fails() {
+            local label="$1"
+            local pattern="$2"
+            local replacement="$3"
+            local tmp
+            tmp="$(mktemp "${RUNNER_TEMP:-/tmp}/PolicyGuardMutant.XXXXXX.lean")"
+            sed "s|${pattern}|${replacement}|" PolicyGuard.lean > "$tmp"
+            if cmp -s PolicyGuard.lean "$tmp"; then
+              rm -f "$tmp"
+              echo "::error::Mutation '${label}' did not modify PolicyGuard.lean"
+              exit 1
+            fi
+            set +e
+            lake env lean "$tmp" >/dev/null 2>&1
+            local rc=$?
+            set -e
+            rm -f "$tmp"
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::Mutant '${label}' unexpectedly compiled (proofs failed to reject regression)"
+              exit 1
+            fi
+            echo "OK: mutant '${label}' rejected by Lean (exit ${rc})"
+          }
+          check_mutant_fails "remove-differentHarness-guard" \
+            'if f.differentHarness then \[\] else \["differentHarness"\]' \
+            '[]'
+          check_mutant_fails "weaken-deploy-betterleaks-deny" \
+            'if !f.betterleaksPassed then \.deny else \.forceAsk' \
+            '.forceAsk'
+
       - name: Deterministic CLI Smoke Tests (policy-guard-lean)
         run: |
           set -euo pipefail
