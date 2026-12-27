@@ -40,7 +40,7 @@ jobs:
             local checker="$2"
             local prefix="$3"
             local prefix_re="${prefix//./\\.}"
-            local declared checked missing out unexpected
+            local declared checked missing out lean_rc unfolded observed missing_out unexpected
             declared="$(grep -E '^theorem [A-Za-z0-9_]+' "$module" | awk '{print $2}' | LC_ALL=C sort -u)"
             checked="$(grep -E "^#print axioms ${prefix_re}[A-Za-z0-9_]+$" "$checker" | sed "s/^#print axioms ${prefix_re}//" | LC_ALL=C sort -u)"
             missing="$(LC_ALL=C comm -23 <(printf '%s\n' "$declared") <(printf '%s\n' "$checked"))"
@@ -48,9 +48,16 @@ jobs:
               echo "::error::Theorems missing from $checker: $missing"
               exit 1
             fi
+            set +e
             out="$(lake env lean "$checker" 2>&1)"
+            lean_rc=$?
+            set -e
             echo "$out"
-            if echo "$out" | grep -E "sorryAx|error:"; then
+            if [ "$lean_rc" -ne 0 ]; then
+              echo "::error::lake env lean $checker failed with exit code $lean_rc."
+              exit 1
+            fi
+            if printf '%s\n' "$out" | grep -E "sorryAx|error:"; then
               echo "::error::Forbidden axiom or Lean error detected in $checker."
               exit 1
             fi
@@ -68,7 +75,14 @@ jobs:
               }
               END { if (prev != "") print prev }
             ')"
-            unexpected="$(printf '%s\n' "$unfolded" | grep 'depends on axioms:' | grep -Ev '^.+depends on axioms: \[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]$' || true)"
+            # Fail closed: every declared theorem must appear as an anchored Lean `#print axioms` record.
+            observed="$(printf '%s\n' "$unfolded" | sed -nE "s/^'${prefix_re}([A-Za-z0-9_]+)' (depends on axioms: \[.*\]|does not depend on any axioms)$/\1/p" | LC_ALL=C sort -u)"
+            missing_out="$(LC_ALL=C comm -23 <(printf '%s\n' "$declared") <(printf '%s\n' "$observed"))"
+            if [ -n "$missing_out" ]; then
+              echo "::error::Declared theorems missing from Lean #print axioms output in $checker: $missing_out"
+              exit 1
+            fi
+            unexpected="$(printf '%s\n' "$unfolded" | grep -E "^'${prefix_re}[A-Za-z0-9_]+' depends on axioms:" | grep -Ev "^'${prefix_re}[A-Za-z0-9_]+' depends on axioms: \[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]$" || true)"
             if [ -n "$unexpected" ]; then
               echo "::error::Unexpected axiom detected in $checker: $unexpected"
               exit 1
