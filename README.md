@@ -41,8 +41,11 @@ guard rules, theorem maintenance discipline, and verification checklist.
   effects it actually classifies (`externalPublish`) strictly `humanApproved`.
   Operations it does not classify (e.g. `deploy`, `secretExport`, `paidAction`,
   `mcpAdd`) are not gated by this hook. PR approval/merge metadata is resolved
-  from `gh pr view` and fails closed when `Author-Harness` or post-fix evidence
-  cannot be verified.
+  from `gh pr view` and fails closed when `Author-Harness`, standalone
+  `Co-Author-Harness` declarations (comma-separated or repeated, outside code
+  fences), or post-fix evidence cannot be verified. All extracted author and
+  co-author harnesses are passed to `policy-guard-lean` as repeatable
+  `--contributor-harness` arguments.
 - `.githooks/{pre-commit,pre-push}`: fail-closed local hygiene hooks checking
   noreply git identity, generic/local PII patterns, and `betterleaks`
   (resolving `betterleaks` via `PATH`, `~/.local/bin`, `~/.local/share/mise/shims`,
