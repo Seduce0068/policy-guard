@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -40,9 +41,12 @@ fn repo_root() -> PathBuf {
 
 fn write_executable(path: &Path, content: &str) {
     fs::write(path, content).expect("write script");
-    let mut perms = fs::metadata(path).expect("metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("chmod");
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod");
+    }
 }
 
 fn setup_fake_env(root: &Path) -> (PathBuf, PathBuf) {
@@ -319,6 +323,148 @@ fn pre_push_blocks_fifo_pii_file_fail_closed() {
         !out.status.success(),
         "pre-push must reject FIFO PII pattern file without hanging"
     );
+}
+
+#[test]
+fn pre_commit_fails_closed_on_invalid_pii_regex() {
+    let tmp = TempDir::new("pc-bad-regex");
+    let (fake_bin, _) = setup_fake_env(tmp.path());
+    let bad_pii = tmp.path().join("bad-pii.txt");
+    fs::write(&bad_pii, "[unclosed\n").expect("write invalid regex");
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    fs::write(repo.join("clean.txt"), "hello world\n").expect("write clean");
+    assert!(run_git(&repo, &["add", "clean.txt"]).status.success());
+
+    let out = run_pre_commit(&repo, &fake_bin, &bad_pii);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "pre-commit must fail closed on invalid PII regex; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("[pre-commit][BLOCK]"),
+        "expected block diagnostic on stderr; stderr={stderr}"
+    );
+}
+
+#[test]
+fn pre_push_fails_closed_on_invalid_pii_regex() {
+    let tmp = TempDir::new("pp-bad-regex");
+    let (fake_bin, _) = setup_fake_env(tmp.path());
+    let bad_pii = tmp.path().join("bad-pii.txt");
+    fs::write(&bad_pii, "[unclosed\n").expect("write invalid regex");
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    fs::write(repo.join("base.txt"), "base\n").expect("write base");
+    assert!(run_git(&repo, &["add", "base.txt"]).status.success());
+    assert!(run_git(&repo, &["commit", "-m", "base"]).status.success());
+    let base_sha = String::from_utf8(run_git(&repo, &["rev-parse", "HEAD"]).stdout)
+        .expect("utf8")
+        .trim()
+        .to_string();
+
+    fs::write(repo.join("base.txt"), "clean update\n").expect("write update");
+    assert!(run_git(&repo, &["add", "base.txt"]).status.success());
+    assert!(run_git(&repo, &["commit", "-m", "clean"]).status.success());
+    let head_sha = String::from_utf8(run_git(&repo, &["rev-parse", "HEAD"]).stdout)
+        .expect("utf8")
+        .trim()
+        .to_string();
+
+    let payload = format!("refs/heads/main {head_sha} refs/heads/main {base_sha}\n");
+    let out = run_pre_push(&repo, &fake_bin, &bad_pii, "origin", &payload);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "pre-push must fail closed on invalid PII regex; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("[pre-push][BLOCK]"),
+        "expected block diagnostic on stderr; stderr={stderr}"
+    );
+}
+
+#[test]
+fn hooks_strip_indented_comments_and_match_s_prefixed_patterns_portably() {
+    let tmp = TempDir::new("hooks-posix-space");
+    let (fake_bin, _) = setup_fake_env(tmp.path());
+    let pii_file = tmp.path().join("pii-posix.txt");
+    // Indented comments containing invalid regex syntax must be stripped via POSIX [[:space:]],
+    // while valid patterns starting with 's' must remain active (regression for BSD grep `\s`).
+    fs::write(
+        &pii_file,
+        "   # [unclosed indented comment\n\t# tabbed comment\n   \nsecret_corp_token\n",
+    )
+    .expect("write pii");
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+
+    fs::write(repo.join("base.txt"), "base\n").expect("write base");
+    assert!(run_git(&repo, &["add", "base.txt"]).status.success());
+    let pc_clean = run_pre_commit(&repo, &fake_bin, &pii_file);
+    assert!(
+        pc_clean.status.success(),
+        "pre-commit must allow clean change with indented comments; stderr={}",
+        String::from_utf8_lossy(&pc_clean.stderr)
+    );
+    assert!(run_git(&repo, &["commit", "-m", "base"]).status.success());
+    let base_sha = String::from_utf8(run_git(&repo, &["rev-parse", "HEAD"]).stdout)
+        .expect("utf8")
+        .trim()
+        .to_string();
+
+    fs::write(repo.join("base.txt"), "still clean\n").expect("write clean2");
+    assert!(run_git(&repo, &["add", "base.txt"]).status.success());
+    assert!(run_git(&repo, &["commit", "-m", "clean2"]).status.success());
+    let clean_sha = String::from_utf8(run_git(&repo, &["rev-parse", "HEAD"]).stdout)
+        .expect("utf8")
+        .trim()
+        .to_string();
+    let clean_payload = format!("refs/heads/main {clean_sha} refs/heads/main {base_sha}\n");
+    let pp_clean = run_pre_push(&repo, &fake_bin, &pii_file, "origin", &clean_payload);
+    assert!(
+        pp_clean.status.success(),
+        "pre-push must allow clean commit with indented comments; stderr={}",
+        String::from_utf8_lossy(&pp_clean.stderr)
+    );
+
+    fs::write(repo.join("leak.txt"), "secret_corp_token\n").expect("write leak");
+    assert!(run_git(&repo, &["add", "leak.txt"]).status.success());
+    let pc_block = run_pre_commit(&repo, &fake_bin, &pii_file);
+    assert!(
+        !pc_block.status.success(),
+        "pre-commit must block s-prefixed PII pattern"
+    );
+    assert!(run_git(&repo, &["commit", "-m", "leak"]).status.success());
+    let leak_sha = String::from_utf8(run_git(&repo, &["rev-parse", "HEAD"]).stdout)
+        .expect("utf8")
+        .trim()
+        .to_string();
+    let leak_payload = format!("refs/heads/main {leak_sha} refs/heads/main {clean_sha}\n");
+    let pp_block = run_pre_push(&repo, &fake_bin, &pii_file, "origin", &leak_payload);
+    assert!(
+        !pp_block.status.success(),
+        "pre-push must block s-prefixed PII pattern"
+    );
+}
+
+#[test]
+fn hooks_avoid_gnu_only_backslash_s_and_process_substitution() {
+    for rel in [".githooks/pre-commit", ".githooks/pre-push"] {
+        let content = fs::read_to_string(repo_root().join(rel)).expect("read hook");
+        assert!(
+            !content.contains(r"\s"),
+            "{rel} must use POSIX [[:space:]] instead of GNU-only \\s"
+        );
+        assert!(
+            !content.contains("<("),
+            "{rel} must use mktemp+trap instead of process substitution <(...)"
+        );
+    }
 }
 
 #[test]

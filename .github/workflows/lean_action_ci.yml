@@ -16,7 +16,7 @@ concurrency:
 jobs:
   lean-and-determinism:
     name: Lean Formal Verification & Determinism
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -94,13 +94,14 @@ jobs:
       - name: Able-to-Fail Lean Mutation Check
         run: |
           set -euo pipefail
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pg-mutant.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
           # Prove key guard theorems actually fail when critical policy guards are weakened/removed.
           check_mutant_fails() {
             local label="$1"
             local pattern="$2"
             local replacement="$3"
-            local tmp
-            tmp="$(mktemp "${RUNNER_TEMP:-/tmp}/PolicyGuardMutant.XXXXXX.lean")"
+            local tmp="${tmp_dir}/PolicyGuardMutant.lean"
             sed "s|${pattern}|${replacement}|" PolicyGuard.lean > "$tmp"
             if cmp -s PolicyGuard.lean "$tmp"; then
               rm -f "$tmp"
@@ -277,7 +278,7 @@ jobs:
 
   rust-check:
     name: Rust Strict Build & Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -287,6 +288,8 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          targets: x86_64-pc-windows-msvc,x86_64-pc-windows-gnu,aarch64-apple-darwin
 
       - name: Validate git hook shell syntax
         run: |
@@ -297,43 +300,96 @@ jobs:
       - name: Hook end-to-end tests (pass2_e2e)
         run: |
           set -euo pipefail
-          rustc --edition 2024 -D warnings --test tests/pass2_e2e.rs -o /tmp/pass2-e2e-test && /tmp/pass2-e2e-test
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pg-ci.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          rustc --edition 2024 -D warnings --test tests/pass2_e2e.rs -o "${tmp_dir}/pass2-e2e-test"
+          "${tmp_dir}/pass2-e2e-test"
 
-      - name: Compile & test std-only Rust binaries (edition 2024, deny warnings)
+      - name: Compile, test & smoke-test std-only Rust binaries (edition 2024, deny warnings)
         run: |
           set -euo pipefail
           rustc --version
-          tail -n +2 policy-guard.rs > /tmp/policy-guard.rs
-          rustc --edition 2024 -D warnings /tmp/policy-guard.rs -o /tmp/policy-guard
-          rustc --edition 2024 -D warnings agy-policy-hook.rs -o /tmp/agy-policy-hook
-          rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o /tmp/agy-policy-hook-test
-          rustc --edition 2024 -D warnings --test /tmp/policy-guard.rs -o /tmp/policy-guard-test
-          /tmp/policy-guard --help > /dev/null
-          /tmp/policy-guard-test
-          /tmp/agy-policy-hook-test
-
-      - name: Rust CLI & Hook Smoke Tests
-        run: |
-          set -euo pipefail
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pg-ci.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tail -n +2 policy-guard.rs > "${tmp_dir}/policy-guard.rs"
+          rustc --edition 2024 -D warnings "${tmp_dir}/policy-guard.rs" -o "${tmp_dir}/policy-guard"
+          rustc --edition 2024 -D warnings agy-policy-hook.rs -o "${tmp_dir}/agy-policy-hook"
+          rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o "${tmp_dir}/agy-policy-hook-test"
+          rustc --edition 2024 -D warnings --test "${tmp_dir}/policy-guard.rs" -o "${tmp_dir}/policy-guard-test"
+          "${tmp_dir}/policy-guard" --help > /dev/null
+          "${tmp_dir}/policy-guard-test"
+          "${tmp_dir}/agy-policy-hook-test"
 
           # policy-guard wrapper returns exit code 2 on missing or unknown action
           set +e
-          /tmp/policy-guard >/dev/null 2>&1
+          "${tmp_dir}/policy-guard" >/dev/null 2>&1
           rc_missing=$?
-          /tmp/policy-guard --action nonexistentAction >/dev/null 2>&1
+          "${tmp_dir}/policy-guard" --action nonexistentAction >/dev/null 2>&1
           rc_unknown=$?
           set -e
           test "$rc_missing" -eq 2
           test "$rc_unknown" -eq 2
 
           # agy-policy-hook allows safe read-only command
-          out_allow="$(printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}}}' | /tmp/agy-policy-hook)"
+          out_allow="$(printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}}}' | "${tmp_dir}/agy-policy-hook")"
           test "$out_allow" = '{"decision":"allow"}'
 
           # agy-policy-hook blocks force push to main (force_ask)
-          out_fp="$(printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"git push --force origin main"}}}' | /tmp/agy-policy-hook)"
+          out_fp="$(printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"git push --force origin main"}}}' | "${tmp_dir}/agy-policy-hook")"
           echo "$out_fp" | grep -q '"decision":"force_ask"'
 
           # agy-policy-hook fails closed on malformed JSON input
-          out_bad="$(printf '%s' '{not-valid-json' | /tmp/agy-policy-hook)"
+          out_bad="$(printf '%s' '{not-valid-json' | "${tmp_dir}/agy-policy-hook")"
+          echo "$out_bad" | grep -q '"decision":"force_ask"'
+
+      - name: Cross-platform Rust metadata check (macOS & Windows targets)
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pg-ci-xcheck.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tail -n +2 policy-guard.rs > "${tmp_dir}/policy-guard.rs"
+          for target in x86_64-pc-windows-msvc x86_64-pc-windows-gnu aarch64-apple-darwin; do
+            rustc --edition 2024 -D warnings --target "$target" --emit=metadata "${tmp_dir}/policy-guard.rs" -o "${tmp_dir}/pg-${target}.rmeta"
+            rustc --edition 2024 -D warnings --target "$target" --test --emit=metadata "${tmp_dir}/policy-guard.rs" -o "${tmp_dir}/pg-test-${target}.rmeta"
+            rustc --edition 2024 -D warnings --target "$target" --emit=metadata agy-policy-hook.rs -o "${tmp_dir}/hook-${target}.rmeta"
+            rustc --edition 2024 -D warnings --target "$target" --test --emit=metadata agy-policy-hook.rs -o "${tmp_dir}/hook-test-${target}.rmeta"
+          done
+
+  rust-windows-check:
+    name: Rust Native Windows Build & Smoke Tests
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+
+      - name: Compile & test std-only Rust binaries on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pg-ci-win.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tail -n +2 policy-guard.rs > "${tmp_dir}/policy-guard.rs"
+          rustc --edition 2024 -D warnings "${tmp_dir}/policy-guard.rs" -o "${tmp_dir}/policy-guard.exe"
+          rustc --edition 2024 -D warnings --test "${tmp_dir}/policy-guard.rs" -o "${tmp_dir}/policy-guard-test.exe"
+          rustc --edition 2024 -D warnings agy-policy-hook.rs -o "${tmp_dir}/agy-policy-hook.exe"
+          rustc --edition 2024 -D warnings --test agy-policy-hook.rs -o "${tmp_dir}/agy-policy-hook-test.exe"
+
+          "${tmp_dir}/policy-guard.exe" --help > /dev/null
+          "${tmp_dir}/policy-guard-test.exe"
+          "${tmp_dir}/agy-policy-hook-test.exe" portability_
+
+          out_allow="$(printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}}}' | "${tmp_dir}/agy-policy-hook.exe")"
+          test "$out_allow" = '{"decision":"allow"}'
+
+          out_fp="$(printf '%s' '{"toolCall":{"name":"run_command","args":{"CommandLine":"\"C:\\Program Files\\Git\\cmd\\git.exe\" push --force origin main"}}}' | "${tmp_dir}/agy-policy-hook.exe")"
+          echo "$out_fp" | grep -q '"decision":"force_ask"'
+
+          out_bad="$(printf '%s' '{not-valid-json' | "${tmp_dir}/agy-policy-hook.exe")"
           echo "$out_bad" | grep -q '"decision":"force_ask"'

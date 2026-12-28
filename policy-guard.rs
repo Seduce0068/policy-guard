@@ -19,8 +19,6 @@ use std::env;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 
 const MAX_UNTRACKED_FILE_BYTES: u64 = 1_048_576;
 const MAX_TOTAL_UNTRACKED_BYTES: u64 = 16 * 1_048_576;
@@ -183,10 +181,29 @@ where
     Ok(cfg)
 }
 
-fn home_dir() -> Option<PathBuf> {
-    env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+fn home_dir_from(
+    home: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if let Some(v) = home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    if is_windows
+        && let Some(v) = userprofile.filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(v));
+    }
+    None
 }
 
+fn home_dir() -> Option<PathBuf> {
+    let home = env::var_os("HOME");
+    let userprofile = env::var_os("USERPROFILE");
+    home_dir_from(home.as_deref(), userprofile.as_deref(), cfg!(windows))
+}
+
+#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(path)
@@ -194,22 +211,56 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn find_in_path(bin_name: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).map(|meta| meta.is_file()).unwrap_or(false)
+}
+
+fn find_executable_in_dir_with(dir: &Path, bin_name: &str, is_windows: bool) -> Option<PathBuf> {
+    if is_windows && !bin_name.to_ascii_lowercase().ends_with(".exe") {
+        let exe_candidate = dir.join(format!("{bin_name}.exe"));
+        if is_executable_file(&exe_candidate) {
+            return Some(exe_candidate);
+        }
+    }
+    let candidate = dir.join(bin_name);
+    if is_executable_file(&candidate) {
+        return Some(candidate);
+    }
+    None
+}
+
+fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
+    find_executable_in_dir_with(dir, bin_name, cfg!(windows))
+}
+
+fn find_in_path_from(bin_name: &str, path_var: Option<&OsStr>, is_windows: bool) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in env::split_paths(path_var) {
         // SAFETY: reject relative/empty PATH entries to prevent cwd hijacking.
         if !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join(bin_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+        if let Some(found) = find_executable_in_dir_with(&dir, bin_name, is_windows) {
+            return Some(found);
         }
     }
     None
 }
 
-fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> {
+fn find_in_path(bin_name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH");
+    find_in_path_from(bin_name, path_var.as_deref(), cfg!(windows))
+}
+
+fn resolve_lean_bin_from(
+    override_path: Option<&PathBuf>,
+    env_bin: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    path_var: Option<&OsStr>,
+    home: Option<&Path>,
+    is_windows: bool,
+) -> Result<PathBuf, String> {
     if let Some(p) = override_path {
         if is_executable_file(p) {
             return Ok(p.clone());
@@ -220,26 +271,28 @@ fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> 
         ));
     }
 
-    if let Ok(env_p) = env::var("POLICY_GUARD_LEAN_BIN")
-        && !env_p.is_empty()
-    {
+    if let Some(env_p) = env_bin.filter(|v| !v.is_empty()) {
         let p = PathBuf::from(env_p);
         if is_executable_file(&p) {
             return Ok(p);
         }
     }
 
-    if let Some(home) = home_dir() {
-        let workspace_bin = home.join(
-            "document/deepseek-harness/default-workspace/policy-guard/.lake/build/bin/policy-guard-lean",
-        );
-        if is_executable_file(&workspace_bin) {
-            return Ok(workspace_bin);
-        }
+    if let Some(exe_dir) = current_exe.and_then(Path::parent)
+        && let Some(sibling) = find_executable_in_dir_with(exe_dir, "policy-guard-lean", is_windows)
+    {
+        return Ok(sibling);
     }
 
-    if let Some(in_path) = find_in_path("policy-guard-lean") {
+    if let Some(in_path) = find_in_path_from("policy-guard-lean", path_var, is_windows) {
         return Ok(in_path);
+    }
+
+    if let Some(home) = home
+        && let Some(local_bin) =
+            find_executable_in_dir_with(&home.join(".local").join("bin"), "policy-guard-lean", is_windows)
+    {
+        return Ok(local_bin);
     }
 
     Err(
@@ -248,23 +301,48 @@ fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> 
     )
 }
 
+fn resolve_lean_bin(override_path: Option<&PathBuf>) -> Result<PathBuf, String> {
+    let env_bin = env::var_os("POLICY_GUARD_LEAN_BIN");
+    let current_exe = env::current_exe().ok();
+    let path_var = env::var_os("PATH");
+    let home = home_dir();
+    resolve_lean_bin_from(
+        override_path,
+        env_bin.as_deref(),
+        current_exe.as_deref(),
+        path_var.as_deref(),
+        home.as_deref(),
+        cfg!(windows),
+    )
+}
+
 fn resolve_betterleaks_in_home(home: &Path) -> Option<PathBuf> {
-    let local_bin = home.join(".local/bin/betterleaks");
-    if is_executable_file(&local_bin) {
+    if let Some(local_bin) = find_executable_in_dir(&home.join(".local").join("bin"), "betterleaks")
+    {
         return Some(local_bin);
     }
-    let go_root = home.join(".local/share/mise/installs/go");
+    let go_root = home.join(".local").join("share").join("mise").join("installs").join("go");
     if let Ok(entries) = fs::read_dir(&go_root) {
         let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         versions.sort();
         for dir in versions.into_iter().rev() {
-            let candidate = dir.join("bin/betterleaks");
-            if is_executable_file(&candidate) {
+            if let Some(candidate) = find_executable_in_dir(&dir.join("bin"), "betterleaks") {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+#[cfg(unix)]
+fn path_from_git_bytes(raw: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(PathBuf::from(OsStr::from_bytes(raw)))
+}
+
+#[cfg(not(unix))]
+fn path_from_git_bytes(raw: &[u8]) -> Option<PathBuf> {
+    std::str::from_utf8(raw).ok().map(PathBuf::from)
 }
 
 fn resolve_betterleaks_bin() -> Option<PathBuf> {
@@ -385,10 +463,13 @@ fn collect_untracked_files(repo: &Path, notes: &mut Vec<String>) -> Option<Vec<P
         if raw.is_empty() {
             continue;
         }
-        let rel = Path::new(OsStr::from_bytes(raw));
-        let full = repo.join(rel);
+        let Some(rel) = path_from_git_bytes(raw) else {
+            notes.push("non-UTF-8 untracked path cannot be scanned; failing closed".to_string());
+            return None;
+        };
+        let full = repo.join(&rel);
         if fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) {
-            files.push(Path::new(".").join(rel));
+            files.push(Path::new(".").join(&rel));
         }
     }
     Some(files)
@@ -807,10 +888,13 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
     let mut untracked_skipped = false;
     let mut total_untracked_bytes: u64 = 0;
     for raw in &untracked_raw {
-        let rel = Path::new(OsStr::from_bytes(raw));
+        let Some(rel) = path_from_git_bytes(raw) else {
+            untracked_skipped = true;
+            continue;
+        };
         let remaining_budget = MAX_TOTAL_UNTRACKED_BYTES.saturating_sub(total_untracked_bytes);
         let file_limit = MAX_UNTRACKED_FILE_BYTES.min(remaining_budget);
-        match read_regular_untracked_file(repo, rel, file_limit) {
+        match read_regular_untracked_file(repo, &rel, file_limit) {
             Some(bytes) if !bytes.contains(&0) => {
                 total_untracked_bytes = total_untracked_bytes.saturating_add(bytes.len() as u64);
                 scan_corpus.push('\n');
@@ -1238,11 +1322,14 @@ fn append_audit_line(path: &Path, line: &str) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return,
     }
-    let opened = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path);
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let opened = opts.open(path);
     if let Ok(mut file) = opened {
         if !file.metadata().is_ok_and(|m| m.file_type().is_file()) {
             return;
@@ -1264,7 +1351,7 @@ fn record_audit_event(
 ) {
     let explicit = env::var("POLICY_GUARD_AUDIT_LOG").ok();
     let xdg = env::var("XDG_STATE_HOME").ok();
-    let home = env::var("HOME").ok();
+    let home = home_dir().and_then(|p| p.into_os_string().into_string().ok());
     let Some(path) =
         resolve_audit_log_path_from(explicit.as_deref(), xdg.as_deref(), home.as_deref())
     else {
@@ -1457,6 +1544,7 @@ mod tests {
         assert!(extract_added_diff_lines(&diff_adding).contains(&leaked));
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolves_betterleaks_dynamically_from_mise_go_installs() {
         use std::os::unix::fs::PermissionsExt;
@@ -1540,6 +1628,7 @@ mod tests {
         assert!(!cfg.review_covers_head);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_betterleaks_config_rejects_symlinks() {
         use std::os::unix::fs::symlink;
@@ -1558,26 +1647,29 @@ mod tests {
 
     #[test]
     fn read_regular_untracked_file_rejects_symlinks_traversal_and_oversized() {
-        use std::os::unix::fs::symlink;
-
         let repo = make_temp_dir("untracked-repo");
         let outside = make_temp_dir("untracked-outside");
         let secret = outside.join("secret.txt");
         fs::write(&secret, "top-secret").unwrap();
 
-        // Direct leaf symlink is rejected.
-        symlink(&secret, repo.join("leaf-link.txt")).unwrap();
-        assert_eq!(
-            read_regular_untracked_file(&repo, Path::new("leaf-link.txt"), 1024),
-            None
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
 
-        // Parent directory symlink is rejected.
-        symlink(&outside, repo.join("dir-link")).unwrap();
-        assert_eq!(
-            read_regular_untracked_file(&repo, Path::new("dir-link/secret.txt"), 1024),
-            None
-        );
+            // Direct leaf symlink is rejected.
+            symlink(&secret, repo.join("leaf-link.txt")).unwrap();
+            assert_eq!(
+                read_regular_untracked_file(&repo, Path::new("leaf-link.txt"), 1024),
+                None
+            );
+
+            // Parent directory symlink is rejected.
+            symlink(&outside, repo.join("dir-link")).unwrap();
+            assert_eq!(
+                read_regular_untracked_file(&repo, Path::new("dir-link/secret.txt"), 1024),
+                None
+            );
+        }
 
         // Parent traversal is rejected.
         assert_eq!(
@@ -1669,6 +1761,7 @@ mod tests {
         assert_eq!(missing, vec!["humanApproved".to_string()]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn scan_does_not_run_repo_controlled_diff_helpers() {
         use std::os::unix::fs::PermissionsExt;
@@ -1756,5 +1849,86 @@ mod tests {
         let content = fs::read_to_string(&tmp).expect("read temp audit log");
         let _ = fs::remove_file(&tmp);
         assert_eq!(content.lines().count(), 2);
+    }
+
+    #[test]
+    fn portability_home_dir_supports_userprofile_fallback_on_windows() {
+        assert_eq!(
+            home_dir_from(
+                Some(OsStr::new("/example-home")),
+                Some(OsStr::new(r"C:\Users\example")),
+                true,
+            ),
+            Some(PathBuf::from("/example-home"))
+        );
+        assert_eq!(
+            home_dir_from(None, Some(OsStr::new(r"C:\Users\example")), true),
+            Some(PathBuf::from(r"C:\Users\example"))
+        );
+        assert_eq!(
+            home_dir_from(
+                Some(OsStr::new("")),
+                Some(OsStr::new(r"C:\Users\example")),
+                true,
+            ),
+            Some(PathBuf::from(r"C:\Users\example"))
+        );
+        assert_eq!(
+            home_dir_from(None, Some(OsStr::new(r"C:\Users\example")), false),
+            None
+        );
+    }
+
+    #[test]
+    fn portability_resolve_lean_bin_uses_sibling_and_exe_suffix() {
+        let dir = make_temp_dir("lean-sibling");
+        let exe_dir = dir.join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let fake_self = exe_dir.join("policy-guard");
+        let lean_exe = exe_dir.join("policy-guard-lean.exe");
+        fs::write(&lean_exe, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&lean_exe).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&lean_exe, perms).unwrap();
+        }
+
+        // Windows resolution finds sibling `.exe` binary without hardcoded workspace paths.
+        let resolved_win = resolve_lean_bin_from(
+            None,
+            None,
+            Some(&fake_self),
+            None,
+            None,
+            true,
+        )
+        .expect("resolve sibling .exe");
+        assert_eq!(resolved_win, lean_exe);
+
+        // Non-Windows resolution ignores `.exe` when searching bare name, then succeeds when bare exists.
+        assert!(resolve_lean_bin_from(None, None, Some(&fake_self), None, None, false).is_err());
+        let lean_unix = exe_dir.join("policy-guard-lean");
+        fs::write(&lean_unix, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&lean_unix).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&lean_unix, perms).unwrap();
+        }
+        let resolved_unix = resolve_lean_bin_from(
+            None,
+            None,
+            Some(&fake_self),
+            None,
+            None,
+            false,
+        )
+        .expect("resolve sibling unix bin");
+        assert_eq!(resolved_unix, lean_unix);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
