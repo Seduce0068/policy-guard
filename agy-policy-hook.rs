@@ -3699,15 +3699,34 @@ fn check_git_commit_secrets(repo: &Path, include_worktree: bool) -> Option<HookD
     check_git_commit_secrets_with(repo, resolve_betterleaks_bin().as_deref(), include_worktree)
 }
 
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn run_git_safe(repo: &Path, args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("git")
+    run_git_safe_with_timeout(repo, args, GIT_COMMAND_TIMEOUT)
+}
+
+fn run_git_safe_with_timeout(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd
         // INVARIANT: repository-local config must not start helper processes.
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-C")
         .arg(repo)
         .args(args)
-        .output()
+        .stdin(Stdio::null());
+    run_with_timeout(&mut cmd, timeout).map_err(|err| {
+        let kind = if err == "command timed out" {
+            io::ErrorKind::TimedOut
+        } else {
+            io::ErrorKind::Other
+        };
+        io::Error::new(kind, err)
+    })
 }
 
 fn check_git_commit_secrets_with(
@@ -3715,7 +3734,20 @@ fn check_git_commit_secrets_with(
     bl_bin: Option<&Path>,
     include_worktree: bool,
 ) -> Option<HookDecision> {
-    let inside = match run_git_safe(repo, &["rev-parse", "--is-inside-work-tree"]) {
+    check_git_commit_secrets_with_timeout(repo, bl_bin, include_worktree, GIT_COMMAND_TIMEOUT)
+}
+
+fn check_git_commit_secrets_with_timeout(
+    repo: &Path,
+    bl_bin: Option<&Path>,
+    include_worktree: bool,
+    git_timeout: Duration,
+) -> Option<HookDecision> {
+    let inside = match run_git_safe_with_timeout(
+        repo,
+        &["rev-parse", "--is-inside-work-tree"],
+        git_timeout,
+    ) {
         Ok(out) => out,
         Err(err) => {
             return Some(HookDecision::force_ask(format!(
@@ -3729,7 +3761,7 @@ fn check_git_commit_secrets_with(
         ));
     }
 
-    let diff_cached = match run_git_safe(
+    let diff_cached = match run_git_safe_with_timeout(
         repo,
         &[
             "diff",
@@ -3738,6 +3770,7 @@ fn check_git_commit_secrets_with(
             "--cached",
             "--quiet",
         ],
+        git_timeout,
     ) {
         Ok(out) => out,
         Err(err) => {
@@ -3757,15 +3790,18 @@ fn check_git_commit_secrets_with(
     };
 
     let unstaged_changed = if include_worktree {
-        let diff_wt =
-            match run_git_safe(repo, &["diff", "--no-ext-diff", "--no-textconv", "--quiet"]) {
-                Ok(out) => out,
-                Err(err) => {
-                    return Some(HookDecision::force_ask(format!(
-                        "[policy-guard/Lean4] git diff を実行できません ({err}); (fail-closed)"
-                    )));
-                }
-            };
+        let diff_wt = match run_git_safe_with_timeout(
+            repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--quiet"],
+            git_timeout,
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                return Some(HookDecision::force_ask(format!(
+                    "[policy-guard/Lean4] git diff を実行できません ({err}); (fail-closed)"
+                )));
+            }
+        };
         match diff_wt.status.code() {
             Some(0) => false,
             Some(1) => true,
@@ -3815,13 +3851,15 @@ fn is_public_repo(repo: &Path) -> bool {
         Ok(Some(_)) | Err(_) => return true,
         Ok(None) => {}
     }
-    if let Ok(out) = run_git_safe(repo, &["config", "--get-regexp", r"^remote\..*\.url$"])
-        && out.status.success()
-    {
-        let urls = String::from_utf8_lossy(&out.stdout);
-        return urls.contains("github.com/") || urls.contains("github.com:");
+    match run_git_safe(repo, &["config", "--get-regexp", r"^remote\..*\.url$"]) {
+        Ok(out) if out.status.success() => {
+            let urls = String::from_utf8_lossy(&out.stdout);
+            urls.contains("github.com/") || urls.contains("github.com:")
+        }
+        Ok(_) => false,
+        // INVARIANT: failed remote inspection (including timeout) is treated as public.
+        Err(_) => true,
     }
-    false
 }
 
 fn diff_contains_added_home_path(diff_text: &str, home_str: &str) -> bool {
@@ -5470,6 +5508,19 @@ mod tests {
         dir
     }
 
+    fn replace_head_with_fifo(repo: &Path) {
+        let head = repo.join(".git").join("HEAD");
+        fs::remove_file(&head).expect("remove HEAD");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&head)
+                .status()
+                .expect("mkfifo should be executable")
+                .success(),
+            "mkfifo failed"
+        );
+    }
+
     #[test]
     fn detects_amend_as_history_rewrite() {
         assert_eq!(
@@ -6595,6 +6646,41 @@ exit 1
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), 131_072);
         assert_eq!(out.stderr.len(), 131_072);
+    }
+
+    #[test]
+    fn run_git_safe_times_out_and_fails_closed() {
+        let repo = make_temp_git_repo("git-timeout");
+        replace_head_with_fifo(&repo);
+        let start = Instant::now();
+        let err =
+            run_git_safe_with_timeout(&repo, &["rev-parse", "HEAD"], Duration::from_millis(150))
+                .expect_err("stalled git must return an error");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "unexpected error: {err}");
+        assert!(err.to_string().contains("timed out"), "unexpected error: {err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn commit_secret_scan_fails_closed_on_git_timeout() {
+        let repo = make_temp_git_repo("git-timeout-commit");
+        replace_head_with_fifo(&repo);
+        let dec =
+            check_git_commit_secrets_with_timeout(&repo, None, false, Duration::from_millis(150))
+                .expect("git timeout must fail closed");
+        assert_eq!(dec.kind, DecisionKind::ForceAsk);
+        assert!(
+            dec.reason.contains("timed out"),
+            "unexpected reason: {}",
+            dec.reason
+        );
+        assert!(
+            dec.reason.contains("fail-closed"),
+            "unexpected reason: {}",
+            dec.reason
+        );
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
