@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![deny(warnings)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
@@ -1955,7 +1955,7 @@ fn fence_marker(stripped: &str) -> Option<(char, usize)> {
     if len >= 3 { Some((ch, len)) } else { None }
 }
 
-fn looks_like_author_harness(stripped: &str) -> bool {
+fn looks_like_header(stripped: &str, key: &str) -> bool {
     let mut s = stripped;
     if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('*')) {
         let trimmed = rest.trim_start();
@@ -1966,7 +1966,6 @@ fn looks_like_author_harness(stripped: &str) -> bool {
     if let Some(rest) = s.strip_prefix("**") {
         s = rest;
     }
-    let key = "author-harness";
     let Some(prefix) = s.get(..key.len()) else {
         return false;
     };
@@ -1980,6 +1979,13 @@ fn looks_like_author_harness(stripped: &str) -> bool {
     rest.trim_start().starts_with(':')
 }
 
+fn is_valid_harness_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn parse_author_harness_strict(line: &str) -> Option<String> {
     let key = "author-harness:";
     let prefix = line.get(..key.len())?;
@@ -1987,21 +1993,65 @@ fn parse_author_harness_strict(line: &str) -> Option<String> {
         return None;
     }
     let token = line[key.len()..].trim();
-    if token.is_empty()
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !is_valid_harness_token(token) {
         return None;
     }
     Some(token.to_ascii_lowercase())
 }
 
-fn parse_author_harness_from_pr_body(body: &str) -> Result<String, String> {
+fn parse_co_author_harness_strict(line: &str) -> Option<Vec<String>> {
+    let key = "co-author-harness:";
+    let prefix = line.get(..key.len())?;
+    if !prefix.eq_ignore_ascii_case(key) {
+        return None;
+    }
+    let rest = line[key.len()..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    for part in rest.split(',') {
+        let token = part.trim();
+        if !is_valid_harness_token(token) {
+            return None;
+        }
+        tokens.push(token.to_ascii_lowercase());
+    }
+    Some(tokens)
+}
+
+fn looks_like_author_harness(stripped: &str) -> bool {
+    looks_like_header(stripped, "author-harness")
+}
+
+fn looks_like_co_author_harness(stripped: &str) -> bool {
+    looks_like_header(stripped, "co-author-harness")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrHarnesses {
+    author: String,
+    co_authors: Vec<String>,
+}
+
+impl PrHarnesses {
+    fn contributors(&self) -> Vec<&str> {
+        let mut out = vec![self.author.as_str()];
+        for token in self.co_authors.iter().map(String::as_str) {
+            if !out.contains(&token) {
+                out.push(token);
+            }
+        }
+        out
+    }
+}
+
+fn parse_pr_harnesses_from_pr_body(body: &str) -> Result<PrHarnesses, String> {
     let mut in_fence = false;
     let mut fence_char = '\0';
     let mut fence_len = 0usize;
-    let mut raw_lines = Vec::new();
+    let mut raw_author_lines = Vec::new();
+    let mut raw_co_author_lines = Vec::new();
     for line in body.lines() {
         let stripped = line.trim();
         if let Some((ch, len)) = fence_marker(stripped) {
@@ -2018,14 +2068,16 @@ fn parse_author_harness_from_pr_body(body: &str) -> Result<String, String> {
             continue;
         }
         if looks_like_author_harness(stripped) {
-            raw_lines.push(stripped.to_string());
+            raw_author_lines.push(stripped.to_string());
+        } else if looks_like_co_author_harness(stripped) {
+            raw_co_author_lines.push(stripped.to_string());
         }
     }
-    if raw_lines.is_empty() {
+    if raw_author_lines.is_empty() {
         return Err("missing standalone Author-Harness declaration".to_string());
     }
     let mut parsed = Vec::new();
-    for line in &raw_lines {
+    for line in &raw_author_lines {
         let token = parse_author_harness_strict(line)
             .ok_or_else(|| format!("invalid Author-Harness declaration: '{line}'"))?;
         if !CANONICAL_HARNESS_TOKENS.contains(&token.as_str()) {
@@ -2037,7 +2089,23 @@ fn parse_author_harness_from_pr_body(body: &str) -> Result<String, String> {
     if parsed.iter().any(|token| token != &first) {
         return Err("conflicting Author-Harness declarations".to_string());
     }
-    Ok(first)
+    let mut co_authors = BTreeSet::new();
+    for line in &raw_co_author_lines {
+        let tokens = parse_co_author_harness_strict(line)
+            .ok_or_else(|| format!("invalid Co-Author-Harness declaration: '{line}'"))?;
+        for token in tokens {
+            if !CANONICAL_HARNESS_TOKENS.contains(&token.as_str()) {
+                return Err(format!(
+                    "non-canonical Co-Author-Harness token: '{token}'"
+                ));
+            }
+            co_authors.insert(token);
+        }
+    }
+    Ok(PrHarnesses {
+        author: first,
+        co_authors: co_authors.into_iter().collect(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2136,9 +2204,23 @@ fn resolve_pr_body_for_approval(tokens: &[String], cwd: &Path) -> Result<String,
 }
 
 const EXECUTOR_HARNESS: &str = "agy";
+const PR_APPROVE_OR_MERGE_CONTEXT: &str =
+    "[policy-guard/Lean4] 【確認要】PR の承認・マージ（prApproveOrMerge）: 実行ハーネスと PR 貢献ハーネスの分離、および事後テスト・レビュー鮮度を検証します";
+
+fn pr_approve_or_merge_lean_flags(harnesses: &PrHarnesses) -> Vec<String> {
+    let mut flags = vec![
+        "--executor-harness".to_string(),
+        EXECUTOR_HARNESS.to_string(),
+    ];
+    for contributor in harnesses.contributors() {
+        flags.push("--contributor-harness".to_string());
+        flags.push(contributor.to_string());
+    }
+    flags
+}
 
 fn evaluate_pr_approve_or_merge(tokens: &[String], cwd: &Path) -> HookDecision {
-    let ctx = "[policy-guard/Lean4] 【確認要】PR の承認・マージ（prApproveOrMerge）: 実行ハーネスと PR 貢献ハーネスの分離、および事後テスト・レビュー鮮度を検証します";
+    let ctx = PR_APPROVE_OR_MERGE_CONTEXT;
     let body = match resolve_pr_body_for_approval(tokens, cwd) {
         Ok(body) => body,
         Err(reason) => {
@@ -2147,22 +2229,19 @@ fn evaluate_pr_approve_or_merge(tokens: &[String], cwd: &Path) -> HookDecision {
             ));
         }
     };
-    let author = match parse_author_harness_from_pr_body(&body) {
-        Ok(author) => author,
+    let harnesses = match parse_pr_harnesses_from_pr_body(&body) {
+        Ok(harnesses) => harnesses,
         Err(reason) => {
             return HookDecision::force_ask(format!(
-                "{ctx} (Author-Harness を検証できません: {reason}; fail-closed)"
+                "{ctx} (Author-Harness / Co-Author-Harness を検証できません: {reason}; fail-closed)"
             ));
         }
     };
+    let flags = pr_approve_or_merge_lean_flags(&harnesses);
+    let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
     eval_lean_decision(
         "prApproveOrMerge",
-        &[
-            "--executor-harness",
-            EXECUTOR_HARNESS,
-            "--contributor-harness",
-            author.as_str(),
-        ],
+        &flag_refs,
         ctx,
     )
 }
@@ -3353,6 +3432,15 @@ fn eval_lean_decision(action: &str, flags: &[&str], context_msg: &str) -> HookDe
             "{context_msg} (policy-guard-lean not found; fail-closed)"
         ));
     };
+    eval_lean_decision_with_bin(&lean_bin, action, flags, context_msg)
+}
+
+fn eval_lean_decision_with_bin(
+    lean_bin: &Path,
+    action: &str,
+    flags: &[&str],
+    context_msg: &str,
+) -> HookDecision {
     let mut cmd = Command::new(&lean_bin);
     cmd.arg("--action").arg(action);
     for f in flags {
@@ -5504,37 +5592,239 @@ mod tests {
 
     #[test]
     fn parses_strict_canonical_author_harness_from_pr_body() {
+        let parsed = parse_pr_harnesses_from_pr_body("Author-Harness: gemini\n").unwrap();
         assert_eq!(
-            parse_author_harness_from_pr_body("Author-Harness: gemini\n"),
-            Ok("gemini".to_string())
+            parsed,
+            PrHarnesses {
+                author: "gemini".to_string(),
+                co_authors: vec![],
+            }
         );
+        let lowercase = parse_pr_harnesses_from_pr_body("author-harness: DSH").unwrap();
+        assert_eq!(lowercase.author, "dsh");
+        assert!(lowercase.co_authors.is_empty());
         assert_eq!(
-            parse_author_harness_from_pr_body("author-harness: DSH"),
-            Ok("dsh".to_string())
-        );
-        assert_eq!(
-            parse_author_harness_from_pr_body(
+            parse_pr_harnesses_from_pr_body(
                 "Author-Harness: gemini\nAuthor-Harness: GEMINI"
-            ),
-            Ok("gemini".to_string())
+            )
+            .unwrap()
+            .author,
+            "gemini"
         );
-        assert!(parse_author_harness_from_pr_body("no declaration").is_err());
-        assert!(parse_author_harness_from_pr_body("Author-Harness: antigravity").is_err());
-        assert!(parse_author_harness_from_pr_body("Author-Harness: gemini-task").is_err());
-        assert!(parse_author_harness_from_pr_body("`Author-Harness: gemini`").is_err());
-        assert!(parse_author_harness_from_pr_body("- Author-Harness: gemini").is_err());
+        assert!(parse_pr_harnesses_from_pr_body("no declaration").is_err());
         assert!(
-            parse_author_harness_from_pr_body("**Author-Harness: gemini**").is_err()
+            parse_pr_harnesses_from_pr_body("Author-Harness: antigravity").is_err()
         );
         assert!(
-            parse_author_harness_from_pr_body("```\nAuthor-Harness: gemini\n```\n").is_err()
+            parse_pr_harnesses_from_pr_body("Author-Harness: gemini-task").is_err()
         );
         assert!(
-            parse_author_harness_from_pr_body(
+            parse_pr_harnesses_from_pr_body("`Author-Harness: gemini`").is_err()
+        );
+        assert!(
+            parse_pr_harnesses_from_pr_body("- Author-Harness: gemini").is_err()
+        );
+        assert!(
+            parse_pr_harnesses_from_pr_body("**Author-Harness: gemini**").is_err()
+        );
+        assert!(
+            parse_pr_harnesses_from_pr_body("```\nAuthor-Harness: gemini\n```\n")
+                .is_err()
+        );
+        assert!(
+            parse_pr_harnesses_from_pr_body(
                 "Author-Harness: gemini\nAuthor-Harness: agy"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_single_co_author_harness_declaration() {
+        let parsed = parse_pr_harnesses_from_pr_body(
+            "Author-Harness: gemini\nCo-Author-Harness: agy\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.author, "gemini");
+        assert_eq!(parsed.co_authors, vec!["agy".to_string()]);
+        assert_eq!(parsed.contributors(), vec!["gemini", "agy"]);
+        assert_eq!(
+            pr_approve_or_merge_lean_flags(&parsed),
+            vec![
+                "--executor-harness",
+                "agy",
+                "--contributor-harness",
+                "gemini",
+                "--contributor-harness",
+                "agy",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<String>>()
+        );
+    }
+
+    #[test]
+    fn parses_comma_separated_and_repeated_co_author_harness_declarations() {
+        let parsed = parse_pr_harnesses_from_pr_body(
+            "Author-Harness: gemini\n\
+             Co-Author-Harness: dsh, agy\n\
+             co-author-harness: claude, DSH\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.co_authors,
+            vec!["agy".to_string(), "claude".to_string(), "dsh".to_string()]
+        );
+        assert_eq!(parsed.contributors(), vec!["gemini", "agy", "claude", "dsh"]);
+        assert_eq!(
+            pr_approve_or_merge_lean_flags(&parsed),
+            vec![
+                "--executor-harness",
+                "agy",
+                "--contributor-harness",
+                "gemini",
+                "--contributor-harness",
+                "agy",
+                "--contributor-harness",
+                "claude",
+                "--contributor-harness",
+                "dsh",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<String>>()
+        );
+
+        let deduped = parse_pr_harnesses_from_pr_body(
+            "Author-Harness: gemini\nCo-Author-Harness: agy, gemini\nCo-Author-Harness: agy\n",
+        )
+        .unwrap();
+        assert_eq!(deduped.co_authors, vec!["agy".to_string(), "gemini".to_string()]);
+        assert_eq!(deduped.contributors(), vec!["gemini", "agy"]);
+    }
+
+    #[test]
+    fn self_approval_blocked_when_executor_listed_only_in_co_author_harness() {
+        let parsed = parse_pr_harnesses_from_pr_body(
+            "Author-Harness: gemini\nCo-Author-Harness: agy\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.author, "gemini");
+        assert_eq!(parsed.co_authors, vec!["agy".to_string()]);
+        assert_eq!(parsed.contributors(), vec!["gemini", "agy"]);
+        let flags = pr_approve_or_merge_lean_flags(&parsed);
+        let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
+        assert_eq!(
+            flag_refs,
+            vec![
+                "--executor-harness",
+                "agy",
+                "--contributor-harness",
+                "gemini",
+                "--contributor-harness",
+                "agy",
+            ]
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = make_temp_dir("pr-self-approval");
+            let lean_bin = dir.join("policy-guard-lean");
+            fs::write(
+                &lean_bin,
+                r#"#!/bin/sh
+set -eu
+executor=""
+contributors=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --action)
+      [ "$2" = "prApproveOrMerge" ] || exit 2
+      shift 2
+      ;;
+    --executor-harness)
+      executor="$2"
+      shift 2
+      ;;
+    --contributor-harness)
+      contributors="$contributors $2"
+      shift 2
+      ;;
+    *)
+      exit 2
+      ;;
+  esac
+done
+[ "$executor" = "agy" ] || exit 2
+case " $contributors " in
+  *" agy "*) ;;
+  *) exit 2 ;;
+esac
+printf '%s\n' '{"decision":"deny","allowed":false,"missing_facts":["contributorHarnesses"]}'
+exit 1
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&lean_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let decision = eval_lean_decision_with_bin(
+                &lean_bin,
+                "prApproveOrMerge",
+                &flag_refs,
+                PR_APPROVE_OR_MERGE_CONTEXT,
+            );
+            assert_eq!(decision.kind, DecisionKind::Deny);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn ignores_harness_declarations_inside_code_fences() {
+        let parsed = parse_pr_harnesses_from_pr_body(
+            "Author-Harness: gemini\n\
+             ```\n\
+             Co-Author-Harness: agy\n\
+             Co-Author-Harness: gemini-task\n\
+             ```\n\
+             Co-Author-Harness: claude\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.co_authors, vec!["claude".to_string()]);
+        assert_eq!(parsed.contributors(), vec!["gemini", "claude"]);
+
+        let tilde = parse_pr_harnesses_from_pr_body(
+            "Author-Harness: gemini\n~~~\nCo-Author-Harness: agy\n~~~\n",
+        )
+        .unwrap();
+        assert!(tilde.co_authors.is_empty());
+
+        assert!(
+            parse_pr_harnesses_from_pr_body(
+                "```\nAuthor-Harness: gemini\nCo-Author-Harness: dsh\n```\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_or_unknown_harness_tokens_fail_closed() {
+        for body in [
+            "Author-Harness: gemini\nCo-Author-Harness: gemini-task\n",
+            "Author-Harness: gemini\nCo-Author-Harness: agy, gemini-task\n",
+            "Author-Harness: gemini\nCo-Author-Harness: antigravity\n",
+            "Author-Harness: gemini\nCo-Author-Harness: agy,\n",
+            "Author-Harness: gemini\n- Co-Author-Harness: agy\n",
+            "Author-Harness: gemini\n**Co-Author-Harness: agy**\n",
+            "Author-Harness: gemini-task\nCo-Author-Harness: agy\n",
+            "Author-Harness: gemini, agy\nCo-Author-Harness: dsh\n",
+        ] {
+            assert!(
+                parse_pr_harnesses_from_pr_body(body).is_err(),
+                "body={body}"
+            );
+        }
     }
 
     #[test]
