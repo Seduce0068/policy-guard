@@ -41,10 +41,11 @@ struct CliConfig {
     test_files_changed_flag: bool,
     expectations_intact: bool,
     human_approved: bool,
-    different_harness: bool,
     recoverable: bool,
     executor_harness: Option<String>,
     pr_author_harness: Option<String>,
+    contributor_harnesses: Vec<String>,
+    review_covers_head: bool,
     help: bool,
 }
 
@@ -58,8 +59,10 @@ struct CollectedFacts {
     test_files_changed: bool,
     expectations_intact: bool,
     human_approved: bool,
-    different_harness: bool,
     recoverable: bool,
+    executor_harness: Option<String>,
+    contributor_harnesses: Vec<String>,
+    review_covers_head: bool,
     notes: Vec<String>,
 }
 
@@ -85,10 +88,11 @@ Options:
   --test-files-changed     Assert test files were modified
   --expectations-intact    Assert test expectations/assertions were not weakened
   --human-approved         Assert explicit human approval is present
-  --different-harness      Assert executor and PR author harnesses differ
   --recoverable            Caller-attested: assert action was verified as mechanically recoverable
-  --executor-harness <name>  Executing harness name (e.g. dsh, opencode, agy)
-  --pr-author-harness <name> PR author harness name (e.g. gemini)
+  --executor-harness <name>  Executing harness: dsh|agy|opencode|gemini|human|claude|bot
+  --pr-author-harness <name> PR author harness (added to contributor set)
+  --contributor-harness <name> Repeatable canonical contributor harness
+  --review-covers-head     Assert review coverage matches current HEAD
   -h, --help               Show this help message"
     );
 }
@@ -140,7 +144,13 @@ where
             "--test-files-changed" => cfg.test_files_changed_flag = true,
             "--expectations-intact" => cfg.expectations_intact = true,
             "--human-approved" => cfg.human_approved = true,
-            "--different-harness" => cfg.different_harness = true,
+            "--different-harness" => {
+                return Err(
+                    "--different-harness is removed; use --executor-harness and \
+                     --contributor-harness/--pr-author-harness"
+                        .to_string(),
+                );
+            }
             "--recoverable" => cfg.recoverable = true,
             "--executor-harness" => {
                 if cfg.executor_harness.is_some() {
@@ -149,7 +159,7 @@ where
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --executor-harness".to_string())?;
-                cfg.executor_harness = Some(val);
+                cfg.executor_harness = Some(parse_canonical_harness(&val)?);
             }
             "--pr-author-harness" => {
                 if cfg.pr_author_harness.is_some() {
@@ -158,8 +168,15 @@ where
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --pr-author-harness".to_string())?;
-                cfg.pr_author_harness = Some(val);
+                cfg.pr_author_harness = Some(parse_canonical_harness(&val)?);
             }
+            "--contributor-harness" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --contributor-harness".to_string())?;
+                cfg.contributor_harnesses.push(parse_canonical_harness(&val)?);
+            }
+            "--review-covers-head" => cfg.review_covers_head = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -554,43 +571,42 @@ fn is_test_path(rel_path: &str) -> bool {
         || file_name.contains("_spec.")
 }
 
-/// INVARIANT: synonymous spellings of one harness compare equal, so a
-/// self-approval cannot pass through a spelling difference.
-fn canonical_harness_name(name: &str) -> String {
-    let normalized = name
-        .trim()
-        .to_ascii_lowercase()
-        .replace(['_', ' '], "-");
-    match normalized.as_str() {
-        "antigravity" | "antigravity-cli" => "agy".to_string(),
-        "deepseek-harness" => "dsh".to_string(),
-        "open-code" => "opencode".to_string(),
-        other => other.to_string(),
-    }
+/// Canonical harness tokens aligned with the shared `pr-harness-guard.yml` allowlist.
+/// Aliases and unknown names are rejected fail-closed rather than normalized.
+const CANONICAL_HARNESSES: [&str; 7] = [
+    "dsh", "agy", "opencode", "gemini", "human", "claude", "bot",
+];
+
+fn canonical_harness_name(name: &str) -> Option<&'static str> {
+    let normalized = name.trim().to_ascii_lowercase();
+    CANONICAL_HARNESSES
+        .iter()
+        .copied()
+        .find(|candidate| normalized == *candidate)
 }
 
-/// Fail-closed: missing or blank harness names never count as different.
-fn harness_differs(executor: Option<&str>, author: Option<&str>) -> bool {
-    let (Some(executor), Some(author)) = (executor, author) else {
-        return false;
-    };
-    let executor = canonical_harness_name(executor);
-    let author = canonical_harness_name(author);
-    !executor.is_empty() && !author.is_empty() && executor != author
+fn parse_canonical_harness(name: &str) -> Result<String, String> {
+    canonical_harness_name(name)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "unknown or non-canonical harness '{name}'; expected one of: {}",
+                CANONICAL_HARNESSES.join("|")
+            )
+        })
 }
 
-/// Whenever either harness flag is supplied, the structured comparison is
-/// authoritative and fails closed if the other side is missing or blank;
-/// `--different-harness` only applies when neither harness name was provided.
-fn resolve_different_harness(cfg: &CliConfig) -> bool {
-    if cfg.executor_harness.is_some() || cfg.pr_author_harness.is_some() {
-        harness_differs(
-            cfg.executor_harness.as_deref(),
-            cfg.pr_author_harness.as_deref(),
-        )
-    } else {
-        cfg.different_harness
+fn effective_contributors(cfg: &CliConfig) -> Vec<String> {
+    let mut contributors = Vec::new();
+    if let Some(author) = cfg.pr_author_harness.as_deref() {
+        contributors.push(author.to_string());
     }
+    for contributor in &cfg.contributor_harnesses {
+        if !contributors.iter().any(|existing| existing == contributor) {
+            contributors.push(contributor.clone());
+        }
+    }
+    contributors
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -1015,8 +1031,10 @@ fn run() -> Result<i32, String> {
         test_files_changed: cfg.test_files_changed_flag,
         expectations_intact: cfg.expectations_intact,
         human_approved: cfg.human_approved,
-        different_harness: resolve_different_harness(&cfg),
         recoverable: cfg.recoverable,
+        executor_harness: cfg.executor_harness.clone(),
+        contributor_harnesses: effective_contributors(&cfg),
+        review_covers_head: cfg.review_covers_head,
         notes: Vec::new(),
     };
 
@@ -1062,8 +1080,14 @@ fn run() -> Result<i32, String> {
     if facts.human_approved {
         cmd.arg("--human-approved");
     }
-    if facts.different_harness {
-        cmd.arg("--different-harness");
+    if let Some(executor) = facts.executor_harness.as_deref() {
+        cmd.arg("--executor-harness").arg(executor);
+    }
+    for contributor in &facts.contributor_harnesses {
+        cmd.arg("--contributor-harness").arg(contributor);
+    }
+    if facts.review_covers_head {
+        cmd.arg("--review-covers-head");
     }
     if facts.recoverable {
         cmd.arg("--recoverable");
@@ -1100,9 +1124,20 @@ fn run() -> Result<i32, String> {
         .map(|s| format!("\"{}\"", escape_json(s)))
         .collect::<Vec<_>>()
         .join(",");
+    let executor_json = facts
+        .executor_harness
+        .as_deref()
+        .map(|h| format!("\"{}\"", escape_json(h)))
+        .unwrap_or_else(|| "null".to_string());
+    let contributors_json = facts
+        .contributor_harnesses
+        .iter()
+        .map(|h| format!("\"{}\"", escape_json(h)))
+        .collect::<Vec<_>>()
+        .join(",");
 
     println!(
-        "{{\"decision\":\"{}\",\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{},\"different_harness\":{},\"recoverable\":{}}},\"notes\":[{}]}}",
+        "{{\"decision\":\"{}\",\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{},\"recoverable\":{},\"executor_harness\":{},\"contributor_harnesses\":[{}],\"review_covers_head\":{}}},\"notes\":[{}]}}",
         escape_json(&decision),
         is_allowed,
         missing_json,
@@ -1117,8 +1152,10 @@ fn run() -> Result<i32, String> {
         facts.test_files_changed,
         facts.expectations_intact,
         facts.human_approved,
-        facts.different_harness,
         facts.recoverable,
+        executor_json,
+        contributors_json,
+        facts.review_covers_head,
         notes_json
     );
 
@@ -1328,9 +1365,15 @@ mod tests {
                 "--action",
                 "prApproveOrMerge",
                 "--executor-harness",
-                "dsh",
+                " DSH ",
                 "--pr-author-harness",
                 "gemini",
+                "--contributor-harness",
+                "opencode",
+                "--contributor-harness",
+                "agy",
+                "--review-covers-head",
+                "--tests-passed",
             ]
             .map(String::from),
         )
@@ -1338,38 +1381,66 @@ mod tests {
         assert_eq!(cfg.action.as_deref(), Some("prApproveOrMerge"));
         assert_eq!(cfg.executor_harness.as_deref(), Some("dsh"));
         assert_eq!(cfg.pr_author_harness.as_deref(), Some("gemini"));
-        assert!(!cfg.different_harness);
-        assert!(resolve_different_harness(&cfg));
-
-        let flag_cfg =
-            parse_args(["--action", "prApproveOrMerge", "--different-harness"].map(String::from))
-                .unwrap();
-        assert!(flag_cfg.different_harness);
-        assert!(resolve_different_harness(&flag_cfg));
+        assert_eq!(
+            cfg.contributor_harnesses,
+            vec!["opencode".to_string(), "agy".to_string()]
+        );
+        assert_eq!(
+            effective_contributors(&cfg),
+            vec![
+                "gemini".to_string(),
+                "opencode".to_string(),
+                "agy".to_string()
+            ]
+        );
+        assert!(cfg.review_covers_head);
+        assert!(cfg.tests_passed);
 
         assert!(parse_args(["--executor-harness"].map(String::from)).is_err());
         assert!(parse_args(["--pr-author-harness"].map(String::from)).is_err());
+        assert!(parse_args(["--contributor-harness"].map(String::from)).is_err());
+        let removed = parse_args(
+            ["--action", "prApproveOrMerge", "--different-harness"].map(String::from),
+        )
+        .unwrap_err();
+        assert!(removed.contains("removed"));
     }
 
     #[test]
-    fn harness_comparison_is_fail_closed_and_canonicalized() {
-        assert!(harness_differs(Some("dsh"), Some("gemini")));
-        assert!(harness_differs(Some("opencode"), Some("agy")));
-        assert!(!harness_differs(Some("DSH"), Some(" dsh ")));
-        assert!(!harness_differs(Some("agy"), Some("antigravity")));
-        assert!(!harness_differs(Some("deepseek-harness"), Some("dsh")));
-        assert!(!harness_differs(Some("open-code"), Some("opencode")));
-        assert!(!harness_differs(Some("dsh"), None));
-        assert!(!harness_differs(None, Some("gemini")));
-        assert!(!harness_differs(Some("  "), Some("gemini")));
+    fn harness_parser_accepts_only_canonical_tokens() {
+        assert_eq!(canonical_harness_name(" dsh "), Some("dsh"));
+        assert_eq!(canonical_harness_name("DSH"), Some("dsh"));
+        for token in ["agy", "opencode", "gemini", "human", "claude", "bot"] {
+            assert_eq!(canonical_harness_name(token), Some(token));
+        }
+        for alias in [
+            "antigravity",
+            "antigravity-cli",
+            "deepseek-harness",
+            "open-code",
+            "gemini-task",
+            "claude-code",
+            "",
+            "   ",
+            "unknown",
+        ] {
+            assert_eq!(canonical_harness_name(alias), None, "alias={alias}");
+            assert!(parse_canonical_harness(alias).is_err(), "alias={alias}");
+        }
 
-        let same_harness_cfg = CliConfig {
-            different_harness: true,
-            executor_harness: Some("agy".to_string()),
-            pr_author_harness: Some("antigravity".to_string()),
+        let cfg = CliConfig {
+            pr_author_harness: Some("gemini".to_string()),
+            contributor_harnesses: vec![
+                "dsh".to_string(),
+                "gemini".to_string(),
+                "bot".to_string(),
+            ],
             ..CliConfig::default()
         };
-        assert!(!resolve_different_harness(&same_harness_cfg));
+        assert_eq!(
+            effective_contributors(&cfg),
+            vec!["gemini".to_string(), "dsh".to_string(), "bot".to_string()]
+        );
     }
 
     #[test]
@@ -1454,30 +1525,19 @@ mod tests {
     }
 
     #[test]
-    fn partial_or_blank_harness_flags_fail_closed_even_with_different_harness() {
-        let blank_author = CliConfig {
-            different_harness: true,
-            executor_harness: Some("dsh".to_string()),
-            pr_author_harness: Some("   ".to_string()),
-            ..CliConfig::default()
-        };
-        assert!(!resolve_different_harness(&blank_author));
-
-        let missing_author = CliConfig {
-            different_harness: true,
-            executor_harness: Some("dsh".to_string()),
-            pr_author_harness: None,
-            ..CliConfig::default()
-        };
-        assert!(!resolve_different_harness(&missing_author));
-
-        let missing_executor = CliConfig {
-            different_harness: true,
-            executor_harness: None,
-            pr_author_harness: Some("gemini".to_string()),
-            ..CliConfig::default()
-        };
-        assert!(!resolve_different_harness(&missing_executor));
+    fn blank_or_alias_harness_flags_fail_closed() {
+        for flag in ["--executor-harness", "--pr-author-harness", "--contributor-harness"] {
+            for bad in ["", "   ", "antigravity", "deepseek-harness", "gemini-task"] {
+                let err = parse_args(
+                    ["--action", "prApproveOrMerge", flag, bad].map(String::from),
+                );
+                assert!(err.is_err(), "flag={flag} bad={bad}");
+            }
+        }
+        let cfg = parse_args(["--action", "prApproveOrMerge"].map(String::from)).unwrap();
+        assert_eq!(cfg.executor_harness, None);
+        assert!(cfg.contributor_harnesses.is_empty());
+        assert!(!cfg.review_covers_head);
     }
 
     #[test]

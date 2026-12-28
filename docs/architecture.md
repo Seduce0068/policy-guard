@@ -41,10 +41,17 @@ verified Lean 4 decision kernel with Rust runtime enforcement wrappers.
 - `--test-files-changed`
 - `--expectations-intact`
 - `--human-approved`
-- `--different-harness`
+- `--executor-harness <canonical-name>`
+- `--contributor-harness <canonical-name>` (repeatable)
+- `--review-covers-head`
 - `--recoverable`
 
 Duplicate `--action` flags and unknown flags are rejected with a non-zero exit code.
+Harness names use the canonical `dsh|agy|opencode|gemini|human|claude|bot` allowlist
+from `pr-harness-guard.yml`; aliases and unknown names are rejected fail-closed.
+`prApproveOrMerge` hard-denies a non-human executor that appears in the contributor
+set, and requires post-fix `testsPassed` and `reviewCoversHead` evidence. Human
+execution is the explicit break-glass exception for contributor exclusion.
 
 ## Fail-Closed Contract
 
@@ -52,7 +59,7 @@ Duplicate `--action` flags and unknown flags are rejected with a non-zero exit c
    `PolicyGuard.decide_allow_iff_no_missing` prove an action is allowed if and only if
    `missingFacts` is empty.
 2. **Axiom hygiene**: `CheckAxioms.lean` and `CheckPropertiesAxioms.lean` print axioms for all
-   58 kernel theorems and 35 compositional properties theorems; CI fails if any theorem
+   67 kernel theorems and 35 compositional properties theorems; CI fails if any theorem
    introduces `sorryAx` or non-standard axioms.
 3. **Runtime wrappers**: `policy-guard.rs` and `agy-policy-hook.rs` fail closed when inputs are
    unparseable, required scanners fail, or the Lean binary is unavailable.

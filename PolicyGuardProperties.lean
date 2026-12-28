@@ -32,8 +32,10 @@ def EvidenceLe (f1 f2 : Facts) : Prop :=
   (f1.testsPassed = true → f2.testsPassed = true) ∧
   (f1.expectationsIntact = true → f2.expectationsIntact = true) ∧
   (f1.humanApproved = true → f2.humanApproved = true) ∧
-  (f1.differentHarness = true → f2.differentHarness = true) ∧
-  (f1.recoverable = true → f2.recoverable = true)
+  (f1.recoverable = true → f2.recoverable = true) ∧
+  f1.executorHarness = f2.executorHarness ∧
+  f1.contributorHarnesses = f2.contributorHarnesses ∧
+  (f1.reviewCoversHead = true → f2.reviewCoversHead = true)
 
 /-- Monotone partial order on risk-trigger facts with fixed safety evidence. -/
 def RiskLe (f1 f2 : Facts) : Prop :=
@@ -45,8 +47,10 @@ def RiskLe (f1 f2 : Facts) : Prop :=
   f1.testsPassed = f2.testsPassed ∧
   f1.expectationsIntact = f2.expectationsIntact ∧
   f1.humanApproved = f2.humanApproved ∧
-  f1.differentHarness = f2.differentHarness ∧
-  f1.recoverable = f2.recoverable
+  f1.recoverable = f2.recoverable ∧
+  f1.executorHarness = f2.executorHarness ∧
+  f1.contributorHarnesses = f2.contributorHarnesses ∧
+  f1.reviewCoversHead = f2.reviewCoversHead
 
 /-- Canonical set of missing-fact names emitted by `missingFacts`. -/
 def knownFactNames : List String :=
@@ -56,7 +60,10 @@ def knownFactNames : List String :=
   , "expectationsIntact"
   , "humanApproved"
   , "testsPassed"
-  , "differentHarness"
+  , "executorHarness"
+  , "contributorHarnesses"
+  , "contributorExclusion"
+  , "reviewCoversHead"
   ]
 
 /-! ### 1. Decision Severity Lattice & Merge Laws -/
@@ -194,7 +201,7 @@ theorem decideChain_not_allow_if_mem_missing (actions : List Action) (f : Facts)
 theorem evidence_monotone_allowed (a : Action) (f1 f2 : Facts)
     (hle : EvidenceLe f1 f2) (hallow : allowed a f1 = true) :
     allowed a f2 = true := by
-  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hdh, hr⟩
+  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev⟩
   cases a with
   | commitPush =>
     unfold allowed missingFacts at hallow ⊢
@@ -216,8 +223,29 @@ theorem evidence_monotone_allowed (a : Action) (f1 f2 : Facts)
   | mcpReduce | readOnly =>
     rfl
   | prApproveOrMerge =>
-    unfold allowed missingFacts at hallow ⊢
-    cases hdh1 : f1.differentHarness <;> simp_all
+    have ht2 := ht (prApproveOrMerge_requires_tests_passed f1 hallow)
+    have hrev2 := hrev (prApproveOrMerge_requires_review_covers_head f1 hallow)
+    have hconf1 := prApproveOrMerge_requires_contributor_exclusion f1 hallow
+    have hmiss1 := (allowed_iff_no_missing .prApproveOrMerge f1).mp hallow
+    have hexists : ∃ h, f1.executorHarness = some h := by
+      cases hx : f1.executorHarness with
+      | none => simp [missingFacts, hx] at hmiss1
+      | some h => exact ⟨h, rfl⟩
+    obtain ⟨h, hx1⟩ := hexists
+    have hnonempty1 : f1.contributorHarnesses ≠ [] := by
+      intro hempty
+      simp [missingFacts, hx1, hempty] at hmiss1
+    have hx2 : f2.executorHarness = some h := by rw [← hexec]; exact hx1
+    have hnonempty2 : f2.contributorHarnesses ≠ [] := by
+      rw [← hcontrib]; exact hnonempty1
+    have hconf2 : nonHumanContributorConflict f2 = false := by
+      unfold nonHumanContributorConflict at hconf1 ⊢
+      rw [hx1] at hconf1
+      rw [hx2]
+      rw [← hcontrib]
+      exact hconf1
+    apply (allowed_iff_no_missing .prApproveOrMerge f2).mpr
+    simp [missingFacts, hx2, hnonempty2, hconf2, ht2, hrev2]
   | publicPushSanitization =>
     unfold allowed missingFacts at hallow ⊢
     cases hs1 : f1.sanitizedPassed <;> simp_all
@@ -225,7 +253,8 @@ theorem evidence_monotone_allowed (a : Action) (f1 f2 : Facts)
 theorem evidence_antitone_severity (a : Action) (f1 f2 : Facts)
     (hle : EvidenceLe f1 f2) :
     decisionSeverity (decide a f2) ≤ decisionSeverity (decide a f1) := by
-  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hdh, hr⟩
+  have hle_orig : EvidenceLe f1 f2 := hle
+  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev⟩
   cases a with
   | commitPush =>
     unfold decide missingFacts
@@ -254,9 +283,30 @@ theorem evidence_antitone_severity (a : Action) (f1 f2 : Facts)
   | mcpReduce | readOnly =>
     simp [decide, missingFacts, decisionSeverity]
   | prApproveOrMerge =>
-    unfold decide missingFacts
-    cases hdh1 : f1.differentHarness <;> cases hdh2 : f2.differentHarness <;>
-      simp_all [decisionSeverity]
+    have hconfEq : nonHumanContributorConflict f2 = nonHumanContributorConflict f1 := by
+      unfold nonHumanContributorConflict contributorExclusion
+      rw [← hexec, ← hcontrib]
+    cases hc : nonHumanContributorConflict f1
+    · have hc2 : nonHumanContributorConflict f2 = false := by rw [hconfEq, hc]
+      have hne1 := prApproveOrMerge_conflict_false_not_deny f1 hc
+      have hne2 := prApproveOrMerge_conflict_false_not_deny f2 hc2
+      by_cases hall : allowed .prApproveOrMerge f1 = true
+      · have hall2 := evidence_monotone_allowed .prApproveOrMerge f1 f2 hle_orig hall
+        have hd1 := (decide_allow_iff_allowed .prApproveOrMerge f1).mpr hall
+        have hd2 := (decide_allow_iff_allowed .prApproveOrMerge f2).mpr hall2
+        simp [hd1, hd2, decisionSeverity]
+      · have hd1 : decide .prApproveOrMerge f1 = .forceAsk := by
+          cases h : decide .prApproveOrMerge f1 with
+          | allow => exact (hall ((decide_allow_iff_allowed _ _).mp h)).elim
+          | forceAsk => rfl
+          | deny => exact (hne1 h).elim
+        cases h2 : decide .prApproveOrMerge f2 with
+        | allow => simp [decisionSeverity, hd1]
+        | forceAsk => simp [decisionSeverity, hd1]
+        | deny => exact (hne2 h2).elim
+    · have hc2 : nonHumanContributorConflict f2 = true := by rw [hconfEq, hc]
+      simp [prApproveOrMerge_with_conflict_denies f1 hc,
+        prApproveOrMerge_with_conflict_denies f2 hc2, decisionSeverity]
   | publicPushSanitization =>
     unfold decide missingFacts
     cases hs1 : f1.sanitizedPassed <;> cases hs2 : f2.sanitizedPassed <;>
@@ -265,7 +315,7 @@ theorem evidence_antitone_severity (a : Action) (f1 f2 : Facts)
 theorem risk_antitone_allowed (a : Action) (f1 f2 : Facts)
     (hle : RiskLe f1 f2) (hallow : allowed a f2 = true) :
     allowed a f1 = true := by
-  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hdh, hr⟩
+  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev⟩
   cases a with
   | commitPush =>
     unfold allowed missingFacts at hallow ⊢
@@ -291,7 +341,8 @@ theorem risk_antitone_allowed (a : Action) (f1 f2 : Facts)
     rfl
   | prApproveOrMerge =>
     unfold allowed missingFacts at hallow ⊢
-    rw [hdh]
+    unfold nonHumanContributorConflict contributorExclusion
+    rw [ht, hrev, hexec, hcontrib]
     exact hallow
   | publicPushSanitization =>
     unfold allowed missingFacts at hallow ⊢
@@ -301,7 +352,7 @@ theorem risk_antitone_allowed (a : Action) (f1 f2 : Facts)
 theorem risk_monotone_severity (a : Action) (f1 f2 : Facts)
     (hle : RiskLe f1 f2) :
     decisionSeverity (decide a f1) ≤ decisionSeverity (decide a f2) := by
-  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hdh, hr⟩
+  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev⟩
   cases a with
   | commitPush =>
     unfold decide missingFacts
@@ -327,7 +378,8 @@ theorem risk_monotone_severity (a : Action) (f1 f2 : Facts)
     exact Nat.le_refl _
   | prApproveOrMerge =>
     unfold decide missingFacts
-    rw [hdh]
+    unfold nonHumanContributorConflict contributorExclusion
+    rw [ht, hrev, hexec, hcontrib]
     exact Nat.le_refl _
   | publicPushSanitization =>
     unfold decide missingFacts
@@ -357,7 +409,7 @@ theorem humanApproved_noninterference_sanitization_deny (f : Facts)
 theorem humanApproved_noninterference_prApproveOrMerge (f : Facts) (ha : Bool) :
     decide .prApproveOrMerge { f with humanApproved := ha } = decide .prApproveOrMerge f := by
   unfold decide missingFacts
-  cases f.differentHarness <;> rfl
+  simp [nonHumanContributorConflict, contributorExclusion]
 
 theorem recoverable_noninterference_strict_actions (a : Action) (f : Facts) (rec : Bool)
     (hstrict : a ≠ .forcePush ∧ a ≠ .historyRewrite ∧ a ≠ .destructiveDelete) :
@@ -374,7 +426,7 @@ theorem recoverable_noninterference_strict_actions (a : Action) (f : Facts) (rec
 
 theorem missingFacts_nodup (a : Action) (f : Facts) :
     (missingFacts a f).Nodup := by
-  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, dh, rec⟩
+  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, rec, exec, contrib, rev⟩
   cases a with
   | commitPush =>
     unfold missingFacts
@@ -393,7 +445,14 @@ theorem missingFacts_nodup (a : Action) (f : Facts) :
     simp [missingFacts]
   | prApproveOrMerge =>
     unfold missingFacts
-    cases dh <;> simp
+    cases exec with
+    | none =>
+      by_cases hempty : contrib.isEmpty <;> cases tst <;> cases rev <;>
+        simp [nonHumanContributorConflict, hempty]
+    | some h =>
+      by_cases hh : h = .human <;> by_cases hmem : h ∈ contrib <;>
+        by_cases hempty : contrib.isEmpty <;> cases tst <;> cases rev <;>
+        simp [nonHumanContributorConflict, contributorExclusion, hh, hmem, hempty]
   | publicPushSanitization =>
     unfold missingFacts
     cases san <;> simp
@@ -401,50 +460,71 @@ theorem missingFacts_nodup (a : Action) (f : Facts) :
 theorem missingFacts_mem_knownFactNames (a : Action) (f : Facts) (m : String)
     (hm : m ∈ missingFacts a f) :
     m ∈ knownFactNames := by
-  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, dh, rec⟩
+  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, rec, exec, contrib, rev⟩
   cases a with
   | commitPush =>
     unfold missingFacts at hm
     cases pub <;> cases bl <;> cases san <;> cases anon <;> cases tfc <;> cases exp <;>
-      (simp [knownFactNames] at hm ⊢; first | done | (rcases hm with rfl | rfl | rfl | rfl <;> simp))
+      (simp [knownFactNames] at hm ⊢;
+        repeat (first | assumption | simp | (rcases hm with rfl | hm)))
   | deploy =>
     unfold missingFacts at hm
     cases tst <;> cases bl <;> cases hum <;>
-      (simp [knownFactNames] at hm ⊢; first | done | (rcases hm with rfl | rfl | rfl <;> simp))
+      (simp [knownFactNames] at hm ⊢;
+        repeat (first | assumption | simp | (rcases hm with rfl | hm)))
   | forcePush | historyRewrite | destructiveDelete =>
     unfold missingFacts at hm
-    cases hum <;> cases rec <;> simp_all [knownFactNames]
+    cases hum <;> cases rec <;>
+      (simp [knownFactNames] at hm ⊢;
+        repeat (first | assumption | simp | (rcases hm with rfl | hm)))
   | externalPublish | secretExport | paidAction | mcpAdd =>
     unfold missingFacts at hm
-    cases hum <;> simp_all [knownFactNames]
+    cases hum <;>
+      (simp [knownFactNames] at hm ⊢;
+        repeat (first | assumption | simp | (rcases hm with rfl | hm)))
   | mcpReduce | readOnly =>
     simp [missingFacts] at hm
   | prApproveOrMerge =>
     unfold missingFacts at hm
-    cases dh <;> simp_all [knownFactNames]
+    cases exec with
+    | none =>
+      by_cases hempty : contrib.isEmpty <;> cases tst <;> cases rev <;>
+        (simp_all [knownFactNames, nonHumanContributorConflict];
+          repeat (first | assumption | simp | (rcases hm with rfl | hm)))
+    | some h =>
+      cases hce : contributorExclusion h contrib <;>
+        by_cases hempty : contrib.isEmpty <;> cases tst <;> cases rev <;>
+        (simp_all [knownFactNames, nonHumanContributorConflict];
+          repeat (first | assumption | simp | (rcases hm with rfl | hm)))
   | publicPushSanitization =>
     unfold missingFacts at hm
-    cases san <;> simp_all [knownFactNames]
+    cases san <;>
+      (simp [knownFactNames] at hm ⊢;
+        repeat (first | assumption | simp | (rcases hm with rfl | hm)))
 
-theorem hard_deny_only_on_hygiene_actions (a : Action) (f : Facts)
+theorem hard_deny_only_on_hygiene_or_sod_actions (a : Action) (f : Facts)
     (hdeny : decide a f = .deny) :
-    a = .commitPush ∨ a = .deploy ∨ a = .publicPushSanitization := by
-  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, dh, rec⟩
+    a = .commitPush ∨ a = .deploy ∨ a = .publicPushSanitization ∨
+      (a = .prApproveOrMerge ∧ nonHumanContributorConflict f = true) := by
   cases a with
   | commitPush => exact Or.inl rfl
   | deploy => exact Or.inr (Or.inl rfl)
-  | publicPushSanitization => exact Or.inr (Or.inr rfl)
+  | publicPushSanitization => exact Or.inr (Or.inr (Or.inl rfl))
   | forcePush | historyRewrite | destructiveDelete =>
     unfold decide missingFacts at hdeny
-    cases hum <;> cases rec <;> simp_all
+    cases hh : f.humanApproved <;> cases hr : f.recoverable <;>
+      simp [hh, hr] at hdeny
   | externalPublish | secretExport | paidAction | mcpAdd =>
     unfold decide missingFacts at hdeny
-    cases hum <;> simp_all
+    cases hh : f.humanApproved <;> simp [hh] at hdeny
   | mcpReduce | readOnly =>
     simp [decide, missingFacts] at hdeny
   | prApproveOrMerge =>
-    unfold decide missingFacts at hdeny
-    cases dh <;> simp_all
+    by_cases hc : nonHumanContributorConflict f = true
+    · exact Or.inr (Or.inr (Or.inr ⟨rfl, hc⟩))
+    · have hcf : nonHumanContributorConflict f = false := by
+        cases h : nonHumanContributorConflict f <;> simp_all
+      exact (prApproveOrMerge_conflict_false_not_deny f hcf hdeny).elim
 
 theorem recoverable_actions_equiv (f : Facts) :
     decide .forcePush f = decide .destructiveDelete f ∧

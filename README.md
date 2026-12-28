@@ -10,13 +10,15 @@ guard rules, theorem maintenance discipline, and verification checklist.
 
 - `PolicyGuard.lean`: `Action` (13 variants), `actionName`/`parseAction`
   (with compile-time round-trip/soundness proofs), `Decision` (`allow` /
-  `forceAsk` / `deny`), `Facts` (including `recoverable : Bool`),
-  `missingFacts`, `allowed`, `decide`, and 58 formal safety/liveness theorems.
+  `forceAsk` / `deny`), canonical `Harness` (aligned with
+  `pr-harness-guard.yml`), `Facts` (including `recoverable : Bool`,
+  `executorHarness`, `contributorHarnesses`, `reviewCoversHead`),
+  `missingFacts`, `allowed`, `decide`, and 67 formal safety/liveness theorems.
 - `PolicyGuardProperties.lean`: 35 compositional properties (decision lattice
   laws, chain fail-closed monotonicity, privilege non-interference,
   `missingFacts` integrity).
 - `CheckAxioms.lean` / `CheckPropertiesAxioms.lean`: run `#print axioms` on all
-  93 theorems (with CI coverage enforcement) to verify zero `sorryAx` and zero
+  102 theorems (with CI coverage enforcement) to verify zero `sorryAx` and zero
   custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
   `.lake/build/bin/policy-guard-lean`.
@@ -30,13 +32,17 @@ guard rules, theorem maintenance discipline, and verification checklist.
   compiled to `~/.local/bin/agy-policy-hook` and wired via
   `~/.gemini/config/hooks.json` (gates `forcePush`, `historyRewrite`,
   non-`/tmp` `destructiveDelete`, `externalPublish`, staged secrets on
-  `git commit` via `betterleaks`, and added local home path leaks on public
-  `git push`). Mechanically proves `--recoverable` (fail-closed) for clean
+  `git commit` via `betterleaks`, added local home path leaks on public
+  `git push`, and `gh pr merge` / `gh pr review --approve` / `gh api` PR
+  review or merge endpoints via `prApproveOrMerge`). Mechanically proves
+  `--recoverable` (fail-closed) for clean
   git-tracked or rebuildable deletions, reflog-backed local history rewrites,
   and non-protected `--force-with-lease` pushes while keeping the external side
   effects it actually classifies (`externalPublish`) strictly `humanApproved`.
   Operations it does not classify (e.g. `deploy`, `secretExport`, `paidAction`,
-  `mcpAdd`) are not gated by this hook.
+  `mcpAdd`) are not gated by this hook. PR approval/merge metadata is resolved
+  from `gh pr view` and fails closed when `Author-Harness` or post-fix evidence
+  cannot be verified.
 - `.githooks/{pre-commit,pre-push}`: fail-closed local hygiene hooks checking
   noreply git identity, generic/local PII patterns, and `betterleaks`
   (resolving `betterleaks` via `PATH`, `~/.local/bin`, `~/.local/share/mise/shims`,
@@ -81,13 +87,18 @@ policy-guard --action deploy --recoverable
 # Denied commitPush with changed test files but missing --expectations-intact
 policy-guard --action commitPush --test-files-changed
 
-# Allowed prApproveOrMerge only when the executor harness differs from the PR author harness
-policy-guard --action prApproveOrMerge --executor-harness dsh --pr-author-harness gemini
+# Allowed prApproveOrMerge only when the executor is absent from the contributor set
+# (repeatable --contributor-harness) and post-fix tests/review cover the current HEAD
+policy-guard --action prApproveOrMerge --executor-harness gemini \
+  --pr-author-harness dsh --contributor-harness agy \
+  --tests-passed --review-covers-head
 
-# Denied prApproveOrMerge when both harnesses are the same (agy == antigravity)
-policy-guard --action prApproveOrMerge --executor-harness agy --pr-author-harness antigravity
+# Hard-denied prApproveOrMerge when a non-human executor is also a contributor
+policy-guard --action prApproveOrMerge --executor-harness agy \
+  --contributor-harness agy --tests-passed --review-covers-head
 
-# Denied prApproveOrMerge without any harness evidence (--different-harness also works as an explicit assertion)
+# Denied prApproveOrMerge without harness/freshness evidence; bare --different-harness
+# was removed, and non-canonical aliases such as antigravity/gemini-task are rejected
 policy-guard --action prApproveOrMerge
 ```
 
