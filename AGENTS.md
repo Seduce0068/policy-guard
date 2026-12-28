@@ -12,7 +12,10 @@ Operational guide for contributors and AI agents working on `policy-guard`.
     - `publicPushSanitization`
     - `commitPush` with `repoIsPublic = true` and `betterleaksPassed = false`
     - `deploy` with `betterleaksPassed = false`
-- `CheckAxioms.lean` and `CheckPropertiesAxioms.lean` verify all 58 kernel theorems and 35
+    - `prApproveOrMerge` when a non-human `executorHarness` is in
+      `contributorHarnesses` (`executorHarness = .human` is the explicit
+      break-glass exception)
+- `CheckAxioms.lean` and `CheckPropertiesAxioms.lean` verify all 67 kernel theorems and 35
   compositional properties theorems depend only on the Lean standard allowlist (`propext`,
   `Classical.choice`, `Quot.sound`) — zero `sorryAx`, zero custom axioms (CI enforces 100%
   coverage of every `theorem` in `PolicyGuard.lean` and `PolicyGuardProperties.lean`).

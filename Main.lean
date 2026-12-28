@@ -43,7 +43,9 @@ private def usage : String :=
     , "  --test-files-changed"
     , "  --expectations-intact"
     , "  --human-approved"
-    , "  --different-harness"
+    , "  --executor-harness <name>    Canonical harness: dsh|agy|opencode|gemini|human|claude|bot"
+    , "  --contributor-harness <name> Repeatable canonical PR contributor harness"
+    , "  --review-covers-head"
     , "  --recoverable"
     ]
 
@@ -72,7 +74,23 @@ private def parseArgs (args : List String) (act : Option Action) (facts : Facts)
   | "--test-files-changed" :: rest => parseArgs rest act { facts with testFilesChanged := true }
   | "--expectations-intact" :: rest => parseArgs rest act { facts with expectationsIntact := true }
   | "--human-approved" :: rest => parseArgs rest act { facts with humanApproved := true }
-  | "--different-harness" :: rest => parseArgs rest act { facts with differentHarness := true }
+  | "--executor-harness" :: val :: rest =>
+    if facts.executorHarness.isSome then
+      .error "duplicate --executor-harness flag"
+    else
+      match parseHarness val with
+      | some h => parseArgs rest act { facts with executorHarness := some h }
+      | none => .error s!"unknown or non-canonical harness: {val}"
+  | ["--executor-harness"] => .error "missing value for --executor-harness"
+  | "--contributor-harness" :: val :: rest =>
+    match parseHarness val with
+    | some h =>
+      parseArgs rest act
+        { facts with contributorHarnesses := facts.contributorHarnesses ++ [h] }
+    | none => .error s!"unknown or non-canonical harness: {val}"
+  | ["--contributor-harness"] => .error "missing value for --contributor-harness"
+  | "--review-covers-head" :: rest =>
+    parseArgs rest act { facts with reviewCoversHead := true }
   | "--recoverable" :: rest => parseArgs rest act { facts with recoverable := true }
   | flag :: _ => .error s!"unknown flag: {flag}"
 

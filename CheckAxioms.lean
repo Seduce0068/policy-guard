@@ -9,7 +9,14 @@ import PolicyGuard
 #print axioms PolicyGuard.historyRewrite_requires_human_or_recoverable
 #print axioms PolicyGuard.public_commitPush_requires_hygiene
 #print axioms PolicyGuard.test_change_requires_expectations_intact
-#print axioms PolicyGuard.prApproveOrMerge_requires_different_harness
+#print axioms PolicyGuard.contributorExclusion_irreflexive
+#print axioms PolicyGuard.prApproveOrMerge_requires_contributor_exclusion
+#print axioms PolicyGuard.contributor_exclusion_denies_self_approval
+#print axioms PolicyGuard.prApproveOrMerge_allowed_implies_not_contributor
+#print axioms PolicyGuard.prApproveOrMerge_requires_tests_passed
+#print axioms PolicyGuard.prApproveOrMerge_requires_review_covers_head
+#print axioms PolicyGuard.prApproveOrMerge_human_break_glass_not_denied
+#print axioms PolicyGuard.prApproveOrMerge_conflict_false_not_deny
 #print axioms PolicyGuard.public_commitPush_no_betterleaks_denies
 #print axioms PolicyGuard.deploy_requires_tests
 #print axioms PolicyGuard.deploy_requires_betterleaks
@@ -29,7 +36,9 @@ import PolicyGuard
 #print axioms PolicyGuard.paidAction_without_human_not_allowed
 #print axioms PolicyGuard.externalPublish_without_human_not_allowed
 #print axioms PolicyGuard.mcpAdd_without_human_not_allowed
-#print axioms PolicyGuard.prApproveOrMerge_without_different_harness_not_allowed
+#print axioms PolicyGuard.prApproveOrMerge_with_conflict_denies
+#print axioms PolicyGuard.prApproveOrMerge_without_tests_not_allowed
+#print axioms PolicyGuard.prApproveOrMerge_without_review_covers_head_not_allowed
 #print axioms PolicyGuard.publicPushSanitization_requires_sanitized
 #print axioms PolicyGuard.publicPushSanitization_unsanitized_denies
 #print axioms PolicyGuard.parseAction_actionName
@@ -54,7 +63,7 @@ import PolicyGuard
 #print axioms PolicyGuard.humanApproved_paidAction_allows
 #print axioms PolicyGuard.humanApproved_mcpAdd_allows
 #print axioms PolicyGuard.deploy_with_all_facts_allows
-#print axioms PolicyGuard.prApproveOrMerge_with_different_harness_allows
+#print axioms PolicyGuard.prApproveOrMerge_with_full_evidence_allows
 #print axioms PolicyGuard.publicPushSanitization_sanitized_allows
 #print axioms PolicyGuard.private_commitPush_no_test_change_allows
 #print axioms PolicyGuard.public_commitPush_with_hygiene_and_intact_allows

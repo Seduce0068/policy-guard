@@ -1618,6 +1618,7 @@ enum MatchedAction {
         include_worktree: bool,
     },
     GitPublicPushCheck { repo_override: GitRepoOverride },
+    PrApproveOrMerge,
 }
 
 fn parse_git_subcommand(args: &[String]) -> (Option<&str>, usize, GitRepoOverride) {
@@ -1703,6 +1704,461 @@ fn parse_git_subcommand(args: &[String]) -> (Option<&str>, usize, GitRepoOverrid
         return (Some(a), i + 1, ov);
     }
     (None, i, ov)
+}
+
+const CANONICAL_HARNESS_TOKENS: [&str; 7] =
+    ["dsh", "agy", "opencode", "gemini", "human", "claude", "bot"];
+const GH_LONG_VALUE_OPTS: &[&str] = &[
+    "--desc",
+    "--filename",
+    "--title",
+    "--description",
+    "--homepage",
+    "--visibility",
+    "--repo",
+    "--hostname",
+    "--source",
+    "--remote",
+    "--remote-url",
+    "--team",
+    "--template",
+    "--license",
+    "--gitignore",
+    "--default-branch",
+    "--add-topic",
+    "--body",
+    "--body-file",
+    "--base",
+    "--head",
+    "--assignee",
+    "--reviewer",
+    "--label",
+    "--milestone",
+    "--project",
+    "--subject",
+    "--match-head-commit",
+    "--squash-message",
+    "--json",
+    "--jq",
+    "--method",
+    "--header",
+    "--input",
+    "--field",
+    "--raw-field",
+    "--cache",
+    "--preview",
+    "--color",
+    "--config",
+    "--browser",
+    "--pager",
+    "--prompt",
+    "--secure-storage",
+    "--git-protocol",
+    "--http-unix-socket",
+    "--verbosity",
+    "--commit",
+    "--author",
+    "--search",
+    "--state",
+    "--limit",
+    "--remove-label",
+    "--add-label",
+];
+const GH_SHORT_VALUE_OPTS: &[char] = &['d', 'f', 't', 'R', 'b', 'B', 'F', 'H', 'q', 'X'];
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct GhParsedArgs {
+    positional: Vec<String>,
+    flags: Vec<String>,
+    values: Vec<(String, String)>,
+    help: bool,
+}
+
+fn parse_gh_args(args: &[String]) -> GhParsedArgs {
+    let mut parsed = GhParsedArgs::default();
+    let mut i = 0;
+    let mut double_dash = false;
+    while i < args.len() {
+        let arg = &args[i];
+        if !double_dash && arg == "--" {
+            double_dash = true;
+            i += 1;
+            continue;
+        }
+        if double_dash || !arg.starts_with('-') || arg == "-" {
+            parsed.positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        parsed.flags.push(arg.clone());
+        if arg == "--help" || arg == "-h" {
+            parsed.help = true;
+        }
+        if arg.starts_with("--")
+            && let Some((flag, value)) = arg.split_once('=')
+        {
+            parsed.values.push((flag.to_string(), value.to_string()));
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if GH_LONG_VALUE_OPTS.contains(&arg.as_str()) {
+                if let Some(value) = args.get(i + 1) {
+                    parsed.values.push((arg.clone(), value.clone()));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let chars: Vec<char> = arg[1..].chars().collect();
+        if let Some((pos, ch)) = chars
+            .iter()
+            .enumerate()
+            .find(|(_, ch)| GH_SHORT_VALUE_OPTS.contains(ch))
+        {
+            let flag = format!("-{ch}");
+            let attached: String = chars[pos + 1..].iter().collect();
+            if !attached.is_empty() {
+                parsed.values.push((flag, attached));
+                i += 1;
+            } else if let Some(value) = args.get(i + 1) {
+                parsed.values.push((flag, value.clone()));
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    parsed
+}
+
+fn gh_flag_value<'a>(parsed: &'a GhParsedArgs, long: &str, short: &str) -> Option<&'a str> {
+    parsed
+        .values
+        .iter()
+        .rev()
+        .find(|(flag, _)| flag == long || flag == short)
+        .map(|(_, value)| value.as_str())
+}
+
+fn gh_repo_override(parsed: &GhParsedArgs) -> Option<String> {
+    gh_flag_value(parsed, "--repo", "-R").map(str::to_string)
+}
+
+fn gh_approval_flag_present(parsed: &GhParsedArgs) -> bool {
+    parsed.flags.iter().any(|flag| {
+        flag == "--approve"
+            || flag.starts_with("--approve=")
+            || short_opt_has_flag(flag, 'a', GH_SHORT_VALUE_OPTS)
+    })
+}
+
+fn approval_payload_matches(value: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
+    let compact: String = lowered
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && *ch != '"' && *ch != '\'')
+        .collect();
+    compact.contains("event=approve") || compact.contains("event:approve")
+}
+
+fn parse_pr_api_pull_target(endpoint: &str) -> Option<(String, String, String)> {
+    let endpoint = endpoint.trim();
+    let endpoint = endpoint
+        .strip_prefix("https://api.github.com/")
+        .or_else(|| endpoint.strip_prefix("http://api.github.com/"))
+        .unwrap_or(endpoint);
+    let path = endpoint
+        .split('?')
+        .next()
+        .unwrap_or(endpoint)
+        .trim_matches('/');
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() == 6
+        && parts[0].eq_ignore_ascii_case("repos")
+        && parts[3].eq_ignore_ascii_case("pulls")
+        && (parts[5].eq_ignore_ascii_case("merge")
+            || parts[5].eq_ignore_ascii_case("reviews"))
+        && !parts[1].is_empty()
+        && !parts[2].is_empty()
+        && !parts[4].is_empty()
+    {
+        Some((
+            parts[1].to_string(),
+            parts[2].to_string(),
+            parts[4].to_string(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn gh_api_pr_approve_or_merge(parsed: &GhParsedArgs) -> bool {
+    let Some(endpoint) = parsed.positional.get(1) else {
+        return false;
+    };
+    if parse_pr_api_pull_target(endpoint).is_none() {
+        return false;
+    }
+    let method_flag_present = parsed.flags.iter().any(|flag| {
+        flag == "-X"
+            || flag == "--method"
+            || flag.starts_with("--method=")
+            || (flag.starts_with("-X") && flag.len() > 2)
+    });
+    let method = gh_flag_value(parsed, "--method", "-X")
+        .map(|method| method.trim().to_ascii_uppercase());
+    let write_field_present = parsed.values.iter().any(|(flag, _)| {
+        matches!(flag.as_str(), "-f" | "-F" | "--field" | "--raw-field" | "--input")
+    }) || parsed.flags.iter().any(|flag| {
+        flag == "--field"
+            || flag.starts_with("--field=")
+            || flag == "--raw-field"
+            || flag.starts_with("--raw-field=")
+            || flag == "--input"
+            || flag.starts_with("--input=")
+            || short_opt_has_flag(flag, 'f', GH_SHORT_VALUE_OPTS)
+            || short_opt_has_flag(flag, 'F', GH_SHORT_VALUE_OPTS)
+    });
+    let approval_payload = parsed
+        .values
+        .iter()
+        .any(|(_, value)| approval_payload_matches(value))
+        || parsed.flags.iter().any(|flag| approval_payload_matches(flag));
+    let method_ambiguous = method_flag_present
+        && method.as_deref().map_or(true, |method| method.is_empty());
+    let non_get = method_ambiguous
+        || method.as_deref().is_some_and(|method| method != "GET")
+        || (method.is_none() && write_field_present);
+    non_get || approval_payload
+}
+
+fn fence_marker(stripped: &str) -> Option<(char, usize)> {
+    let mut chars = stripped.chars();
+    let ch = chars.next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = 1 + chars.take_while(|&c| c == ch).count();
+    if len >= 3 { Some((ch, len)) } else { None }
+}
+
+fn looks_like_author_harness(stripped: &str) -> bool {
+    let mut s = stripped;
+    if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('*')) {
+        let trimmed = rest.trim_start();
+        if trimmed.len() < rest.len() {
+            s = trimmed;
+        }
+    }
+    if let Some(rest) = s.strip_prefix("**") {
+        s = rest;
+    }
+    let key = "author-harness";
+    let Some(prefix) = s.get(..key.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(key) {
+        return false;
+    }
+    let mut rest = &s[key.len()..];
+    if let Some(after_bold) = rest.strip_prefix("**") {
+        rest = after_bold;
+    }
+    rest.trim_start().starts_with(':')
+}
+
+fn parse_author_harness_strict(line: &str) -> Option<String> {
+    let key = "author-harness:";
+    let prefix = line.get(..key.len())?;
+    if !prefix.eq_ignore_ascii_case(key) {
+        return None;
+    }
+    let token = line[key.len()..].trim();
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(token.to_ascii_lowercase())
+}
+
+fn parse_author_harness_from_pr_body(body: &str) -> Result<String, String> {
+    let mut in_fence = false;
+    let mut fence_char = '\0';
+    let mut fence_len = 0usize;
+    let mut raw_lines = Vec::new();
+    for line in body.lines() {
+        let stripped = line.trim();
+        if let Some((ch, len)) = fence_marker(stripped) {
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+                fence_len = len;
+            } else if ch == fence_char && len >= fence_len && stripped.len() == len {
+                in_fence = false;
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if looks_like_author_harness(stripped) {
+            raw_lines.push(stripped.to_string());
+        }
+    }
+    if raw_lines.is_empty() {
+        return Err("missing standalone Author-Harness declaration".to_string());
+    }
+    let mut parsed = Vec::new();
+    for line in &raw_lines {
+        let token = parse_author_harness_strict(line)
+            .ok_or_else(|| format!("invalid Author-Harness declaration: '{line}'"))?;
+        if !CANONICAL_HARNESS_TOKENS.contains(&token.as_str()) {
+            return Err(format!("non-canonical Author-Harness token: '{token}'"));
+        }
+        parsed.push(token);
+    }
+    let first = parsed[0].clone();
+    if parsed.iter().any(|token| token != &first) {
+        return Err("conflicting Author-Harness declarations".to_string());
+    }
+    Ok(first)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrApprovalSource {
+    GhPr {
+        target: Option<String>,
+        repo: Option<String>,
+    },
+    GhApi {
+        owner: String,
+        repo: String,
+        number: String,
+    },
+}
+
+fn parse_pr_approval_source(tokens: &[String]) -> Option<PrApprovalSource> {
+    if tokens.is_empty() || basename(&tokens[0]) != "gh" {
+        return None;
+    }
+    let parsed = parse_gh_args(&tokens[1..]);
+    match parsed.positional.first().map(String::as_str) {
+        Some("pr") => {
+            let sub = parsed.positional.get(1).map(String::as_str)?;
+            if sub != "merge" && sub != "review" {
+                return None;
+            }
+            Some(PrApprovalSource::GhPr {
+                target: parsed.positional.get(2).cloned(),
+                repo: gh_repo_override(&parsed),
+            })
+        }
+        Some("api") => {
+            let endpoint = parsed.positional.get(1)?;
+            let (owner, repo, number) = parse_pr_api_pull_target(endpoint)?;
+            Some(PrApprovalSource::GhApi {
+                owner,
+                repo,
+                number,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn resolve_pr_body_for_approval(tokens: &[String], cwd: &Path) -> Result<String, String> {
+    let source = parse_pr_approval_source(tokens)
+        .ok_or_else(|| "could not resolve gh PR target".to_string())?;
+    let mut cmd = Command::new("gh");
+    cmd.arg("pr").arg("view");
+    match source {
+        PrApprovalSource::GhPr { target, repo } => {
+            if let Some(target) = target {
+                cmd.arg(target);
+            }
+            if let Some(repo) = repo {
+                cmd.arg("--repo").arg(repo);
+            }
+        }
+        PrApprovalSource::GhApi {
+            owner,
+            repo,
+            number,
+        } => {
+            cmd.arg(number).arg("--repo").arg(format!("{owner}/{repo}"));
+        }
+    }
+    cmd.arg("--json").arg("body,headRefOid");
+    cmd.current_dir(cwd)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_PAGER", "cat")
+        .env("PAGER", "cat")
+        .stdin(Stdio::null());
+    let out = run_with_timeout(&mut cmd, Duration::from_secs(3))
+        .map_err(|err| format!("gh pr view failed: {err}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "gh pr view exited {}",
+            out.status.code().unwrap_or(2)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Ok(JsonVal::Obj(map)) = JsonParser::parse_all(stdout.trim()) else {
+        return Err("gh pr view returned invalid JSON".to_string());
+    };
+    let body = map
+        .get("body")
+        .and_then(JsonVal::as_str)
+        .ok_or_else(|| "gh pr view response missing body".to_string())?;
+    let head_oid = map
+        .get("headRefOid")
+        .and_then(JsonVal::as_str)
+        .filter(|oid| !oid.is_empty())
+        .ok_or_else(|| "gh pr view response missing headRefOid".to_string())?;
+    let _ = head_oid;
+    Ok(body.to_string())
+}
+
+const EXECUTOR_HARNESS: &str = "agy";
+
+fn evaluate_pr_approve_or_merge(tokens: &[String], cwd: &Path) -> HookDecision {
+    let ctx = "[policy-guard/Lean4] 【確認要】PR の承認・マージ（prApproveOrMerge）: 実行ハーネスと PR 貢献ハーネスの分離、および事後テスト・レビュー鮮度を検証します";
+    let body = match resolve_pr_body_for_approval(tokens, cwd) {
+        Ok(body) => body,
+        Err(reason) => {
+            return HookDecision::force_ask(format!(
+                "{ctx} (PR metadata を検証できません: {reason}; fail-closed)"
+            ));
+        }
+    };
+    let author = match parse_author_harness_from_pr_body(&body) {
+        Ok(author) => author,
+        Err(reason) => {
+            return HookDecision::force_ask(format!(
+                "{ctx} (Author-Harness を検証できません: {reason}; fail-closed)"
+            ));
+        }
+    };
+    eval_lean_decision(
+        "prApproveOrMerge",
+        &[
+            "--executor-harness",
+            EXECUTOR_HARNESS,
+            "--contributor-harness",
+            author.as_str(),
+        ],
+        ctx,
+    )
 }
 
 fn has_help_flag_with_value_opts(
@@ -2329,72 +2785,49 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
             }
         }
         "gh" => {
-            let gh_long_val_opts: &[&str] = &[
-                "--desc",
-                "--filename",
-                "--title",
-                "--description",
-                "--homepage",
-                "--visibility",
-                "--repo",
-                "--hostname",
-                "--source",
-                "--remote",
-                "--team",
-                "--template",
-                "--license",
-                "--gitignore",
-            ];
-            let gh_short_val_opts: &[char] = &['d', 'f', 't', 'R'];
-            if has_help_flag_with_value_opts(rest, gh_long_val_opts, gh_short_val_opts) {
+            let parsed = parse_gh_args(rest);
+            if parsed.help {
                 return actions;
             }
-            let mut pos: Vec<&str> = Vec::new();
-            let mut has_public_flag = false;
-            let mut has_public_vis = false;
-            let mut double_dash = false;
-            let mut idx = 0;
-            while idx < rest.len() {
-                let a = rest[idx].as_str();
-                if !double_dash && a == "--" {
-                    double_dash = true;
-                    idx += 1;
-                    continue;
-                }
-                if !double_dash && a.starts_with('-') {
-                    if a == "--public" {
-                        has_public_flag = true;
-                    } else if a == "--visibility=public" {
-                        has_public_vis = true;
-                    } else if a == "--visibility" {
-                        if rest.get(idx + 1).map(String::as_str) == Some("public") {
-                            has_public_vis = true;
-                        }
-                        idx += 2;
-                        continue;
-                    }
-                    if gh_long_val_opts.contains(&a)
-                        || short_opt_consumes_next_arg(a, gh_short_val_opts)
-                    {
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                    }
-                    continue;
-                }
-                pos.push(a);
-                idx += 1;
-            }
-            if pos.first() == Some(&"repo") {
-                if (pos.get(1) == Some(&"create") && has_public_flag)
-                    || (pos.get(1) == Some(&"edit") && has_public_vis)
+            let pos = &parsed.positional;
+            if pos.first().map(String::as_str) == Some("repo") {
+                let has_public_flag = parsed
+                    .flags
+                    .iter()
+                    .any(|flag| flag == "--public" || flag.starts_with("--public="));
+                let has_public_vis = parsed
+                    .values
+                    .iter()
+                    .any(|(flag, value)| {
+                        flag == "--visibility" && value.eq_ignore_ascii_case("public")
+                    })
+                    || parsed
+                        .flags
+                        .iter()
+                        .any(|flag| flag.eq_ignore_ascii_case("--visibility=public"));
+                if (pos.get(1).map(String::as_str) == Some("create") && has_public_flag)
+                    || (pos.get(1).map(String::as_str) == Some("edit") && has_public_vis)
                 {
                     actions.push(MatchedAction::ExternalPublish);
-                } else if pos.get(1) == Some(&"delete") {
+                } else if pos.get(1).map(String::as_str) == Some("delete") {
                     actions.push(MatchedAction::DestructiveDelete);
                 }
-            } else if pos.first() == Some(&"gist") && pos.get(1) == Some(&"create") {
+            } else if pos.first().map(String::as_str) == Some("gist")
+                && pos.get(1).map(String::as_str) == Some("create")
+            {
                 actions.push(MatchedAction::ExternalPublish);
+            } else if pos.first().map(String::as_str) == Some("pr") {
+                match pos.get(1).map(String::as_str) {
+                    Some("merge") => actions.push(MatchedAction::PrApproveOrMerge),
+                    Some("review") if gh_approval_flag_present(&parsed) => {
+                        actions.push(MatchedAction::PrApproveOrMerge);
+                    }
+                    _ => {}
+                }
+            } else if pos.first().map(String::as_str) == Some("api")
+                && gh_api_pr_approve_or_merge(&parsed)
+            {
+                actions.push(MatchedAction::PrApproveOrMerge);
             }
         }
         "gwscli" => {
@@ -4197,6 +4630,9 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
                     };
                     eval_lean_decision("externalPublish", &[], ctx)
                 }
+                MatchedAction::PrApproveOrMerge => {
+                    evaluate_pr_approve_or_merge(&stripped, &current_cwd)
+                }
                 MatchedAction::GitCommit {
                     repo_override,
                     include_worktree,
@@ -4916,6 +5352,144 @@ mod tests {
         );
         assert!(classify_cmd_line("gh gist create --help").is_empty());
         assert!(classify_cmd_line("gh gist list").is_empty());
+    }
+
+    #[test]
+    fn classifies_gh_pr_merge_and_review_approval() {
+        for cmd in [
+            "gh pr merge 123 --squash",
+            "gh -R owner/repo pr merge 123 --merge",
+            "gh pr review 123 --approve",
+            "gh pr review 123 -a",
+            "gh pr review 123 --approve --body ok",
+            "gh pr review 123 -ab",
+        ] {
+            assert_eq!(
+                classify_cmd_line(cmd),
+                vec![MatchedAction::PrApproveOrMerge],
+                "cmd={cmd}"
+            );
+        }
+        assert!(classify_cmd_line("gh pr review 123 --comment -b hi").is_empty());
+        assert!(classify_cmd_line("gh pr review 123 --request-changes").is_empty());
+        assert!(classify_cmd_line("gh pr merge 123 --help").is_empty());
+        assert!(classify_cmd_line("gh pr list").is_empty());
+
+        let to_vec = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_pr_approval_source(&to_vec(&["gh", "-R", "owner/repo", "pr", "merge", "42"])),
+            Some(PrApprovalSource::GhPr {
+                target: Some("42".to_string()),
+                repo: Some("owner/repo".to_string())
+            })
+        );
+        assert_eq!(
+            parse_pr_approval_source(&to_vec(&[
+                "gh",
+                "api",
+                "repos/owner/repo/pulls/7/reviews",
+                "-f",
+                "event=APPROVE"
+            ])),
+            Some(PrApprovalSource::GhApi {
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+                number: "7".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn classifies_gh_api_pr_merge_and_review_endpoints() {
+        for cmd in [
+            "gh api repos/o/r/pulls/1/merge -X PUT",
+            "gh api --method POST repos/o/r/pulls/1/merge",
+            "gh api repos/o/r/pulls/1/reviews -X POST",
+            "gh api repos/o/r/pulls/1/reviews -f event=APPROVE",
+            "gh api /repos/o/r/pulls/2/reviews --method POST --raw-field event=APPROVE",
+            "gh api https://api.github.com/repos/o/r/pulls/3/merge -XPUT",
+            "gh api repos/o/r/pulls/1/reviews -X GET -f event=APPROVE",
+        ] {
+            assert_eq!(
+                classify_cmd_line(cmd),
+                vec![MatchedAction::PrApproveOrMerge],
+                "cmd={cmd}"
+            );
+        }
+        for cmd in [
+            "gh api repos/o/r/pulls/1/reviews",
+            "gh api -X GET repos/o/r/pulls/1/reviews",
+            "gh api repos/o/r/pulls/1/merge -X GET",
+            "gh api repos/o/r/pulls/1",
+            "gh api repos/o/r/issues/1/comments -X POST",
+            "gh api --help repos/o/r/pulls/1/reviews",
+        ] {
+            assert!(classify_cmd_line(cmd).is_empty(), "cmd={cmd}");
+        }
+        assert_eq!(
+            parse_pr_api_pull_target("https://api.github.com/repos/o/r/pulls/12/merge?x=1"),
+            Some(("o".to_string(), "r".to_string(), "12".to_string()))
+        );
+    }
+
+    #[test]
+    fn parses_strict_canonical_author_harness_from_pr_body() {
+        assert_eq!(
+            parse_author_harness_from_pr_body("Author-Harness: gemini\n"),
+            Ok("gemini".to_string())
+        );
+        assert_eq!(
+            parse_author_harness_from_pr_body("author-harness: DSH"),
+            Ok("dsh".to_string())
+        );
+        assert_eq!(
+            parse_author_harness_from_pr_body(
+                "Author-Harness: gemini\nAuthor-Harness: GEMINI"
+            ),
+            Ok("gemini".to_string())
+        );
+        assert!(parse_author_harness_from_pr_body("no declaration").is_err());
+        assert!(parse_author_harness_from_pr_body("Author-Harness: antigravity").is_err());
+        assert!(parse_author_harness_from_pr_body("Author-Harness: gemini-task").is_err());
+        assert!(parse_author_harness_from_pr_body("`Author-Harness: gemini`").is_err());
+        assert!(parse_author_harness_from_pr_body("- Author-Harness: gemini").is_err());
+        assert!(
+            parse_author_harness_from_pr_body("**Author-Harness: gemini**").is_err()
+        );
+        assert!(
+            parse_author_harness_from_pr_body("```\nAuthor-Harness: gemini\n```\n").is_err()
+        );
+        assert!(
+            parse_author_harness_from_pr_body(
+                "Author-Harness: gemini\nAuthor-Harness: agy"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn gh_pr_approval_and_bypasses_fail_closed_when_unverifiable() {
+        let missing_cwd = Path::new("/nonexistent-policy-guard-gh-test");
+        for cmd in [
+            "gh pr merge 1",
+            "gh pr review 1 --approve",
+            "gh pr review 1 -a",
+            "gh api repos/o/r/pulls/1/merge -X PUT",
+            "gh api repos/o/r/pulls/1/reviews -f event=APPROVE",
+            "command gh pr merge 1",
+            "env FOO=1 gh pr review -a",
+            "bash -c 'gh pr merge 1'",
+            "sh -c \"gh api repos/o/r/pulls/1/reviews -f event=APPROVE\"",
+        ] {
+            let dec = evaluate_cmdline(cmd, missing_cwd, 0);
+            assert_eq!(dec.kind, DecisionKind::ForceAsk, "cmd={cmd}");
+            assert_eq!(
+                classify_reason_kind(&dec),
+                "pr_approve_or_merge",
+                "cmd={cmd} reason={}",
+                dec.reason
+            );
+        }
     }
 
     #[test]

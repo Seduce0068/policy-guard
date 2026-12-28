@@ -118,8 +118,8 @@ jobs:
             fi
             echo "OK: mutant '${label}' rejected by Lean (exit ${rc})"
           }
-          check_mutant_fails "remove-differentHarness-guard" \
-            'if f.differentHarness then \[\] else \["differentHarness"\]' \
+          check_mutant_fails "remove-contributor-exclusion-guard" \
+            'if nonHumanContributorConflict f then \["contributorExclusion"\] else \[\]' \
             '[]'
           check_mutant_fails "weaken-deploy-betterleaks-deny" \
             'if !f.betterleaksPassed then \.deny else \.forceAsk' \
@@ -160,7 +160,7 @@ jobs:
           test "$rc" -eq 1
           echo "$out" | grep -q '"allowed":false'
 
-          # 6. prApproveOrMerge without different-harness is denied (exit 1)
+          # 6. prApproveOrMerge without harness evidence is denied (exit 1)
           set +e
           out="$("$BIN" --action prApproveOrMerge)"
           rc=$?
@@ -168,9 +168,22 @@ jobs:
           test "$rc" -eq 1
           echo "$out" | grep -q '"allowed":false'
 
-          # 7. prApproveOrMerge with different-harness is allowed (exit 0)
-          out="$("$BIN" --action prApproveOrMerge --different-harness)"
+          # 7. prApproveOrMerge with separate executor/contributor and fresh head is allowed (exit 0)
+          out="$("$BIN" --action prApproveOrMerge \
+            --executor-harness gemini --contributor-harness agy \
+            --tests-passed --review-covers-head)"
           test "$out" = "$ALLOW_JSON"
+
+          # 7b. prApproveOrMerge hard-denies self-approval by a contributor harness (exit 1, decision=deny)
+          set +e
+          out="$("$BIN" --action prApproveOrMerge \
+            --executor-harness agy --contributor-harness agy \
+            --tests-passed --review-covers-head)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"decision":"deny"'
+          echo "$out" | grep -q '"allowed":false'
 
           # 8. public commitPush without hygiene flags is denied (exit 1, decision=deny)
           set +e
@@ -250,7 +263,10 @@ jobs:
             "--unknown-flag --help" \
             "--action readOnly --unknown-flag" \
             "--action readOnly --action deploy" \
-            "--action readOnly --action deploy --help"; do
+            "--action readOnly --action deploy --help" \
+            "--action prApproveOrMerge --different-harness" \
+            "--action prApproveOrMerge --executor-harness antigravity" \
+            "--action prApproveOrMerge --contributor-harness gemini-task"; do
             set +e
             # shellcheck disable=SC2086
             "$BIN" $bad_args >/dev/null 2>&1
