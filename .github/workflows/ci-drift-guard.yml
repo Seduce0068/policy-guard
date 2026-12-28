@@ -1,0 +1,19 @@
+name: ci-drift-guard
+
+on:
+  pull_request:
+    branches: ["**"]
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-ci-drift:
+    uses: Seduce0068/workflows/.github/workflows/ci-drift-guard.yml@53f48f1dd3d6a3fc524966a389fc640fe9fd515d # v1
