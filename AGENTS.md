@@ -26,6 +26,17 @@ Operational guide for contributors and AI agents working on `policy-guard`.
 - `policy-guard.rs`: std-only Rust (`edition 2024`, `#![forbid(unsafe_code)]`, `#![deny(warnings)]`) CLI wrapper over `policy-guard-lean` with repository/hygiene inspection. Same exit codes (`0` / `1` / `2`).
 - `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary. Reads hook JSON on stdin, emits `{"decision":"allow"|"force_ask"|"deny",...}` on stdout, and exits `0` per hook protocol (failing closed to `force_ask` on malformed or unreadable stdin).
 
+## Domain Glossary
+
+| Concept | Canonical Symbol / Term | Forbidden Aliases / Synonyms | Source of Truth |
+| --- | --- | --- | --- |
+| Harness identifier | `dsh\|agy\|opencode\|gemini\|human\|claude\|bot` | `codex`, `antigravity`, `claude-code`, `deepseek` | `PolicyGuard.lean` / `Main.lean` |
+| Policy verdict (Lean / JSON) | `allow`, `forceAsk` / `force_ask`, `deny` | `permit`, `ask`, `block`, `reject` | `PolicyGuard.lean` / `Main.lean` |
+| Unsatisfied preconditions | `missingFacts` (JSON: `missing_facts`) | `violations`, `failed_checks`, `reasons` | `PolicyGuard.lean` / `Main.lean` |
+| Local reversible override | `recoverable` (`--recoverable`) | `reversible`, `safe_retry`, `soft_delete` | `PolicyGuard.lean` / `Main.lean` |
+| Human approval fact | `humanApproved` (`--human-approved`) | `approved`, `confirmed`, `user_ok` | `PolicyGuard.lean` / `Main.lean` |
+| Cross-harness SoD inputs | `executorHarness`, `contributorHarnesses` | `reviewer_harness`, `author_harness`, `actor` | `PolicyGuard.lean` / `Main.lean` |
+
 ## Mandatory Verification Before Pushing
 
 Run all applicable checks for the files you modified:
