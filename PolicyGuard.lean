@@ -15,6 +15,7 @@ inductive Action where
   | readOnly
   | prApproveOrMerge
   | publicPushSanitization
+  | creatorMasterWrite
   deriving Repr, DecidableEq, Inhabited
 
 /-- Canonical CLI name for each governed action. -/
@@ -32,6 +33,7 @@ def actionName : Action → String
   | .readOnly => "readOnly"
   | .prApproveOrMerge => "prApproveOrMerge"
   | .publicPushSanitization => "publicPushSanitization"
+  | .creatorMasterWrite => "creatorMasterWrite"
 
 /-- Parses a canonical CLI action name into an `Action` (fail-closed on unknown names). -/
 def parseAction : String → Option Action
@@ -48,6 +50,7 @@ def parseAction : String → Option Action
   | "readOnly" => some .readOnly
   | "prApproveOrMerge" => some .prApproveOrMerge
   | "publicPushSanitization" => some .publicPushSanitization
+  | "creatorMasterWrite" => some .creatorMasterWrite
   | _ => none
 
 /-- Unified enforcement decision derived from `(Action, Facts)`. -/
@@ -104,6 +107,8 @@ structure Facts where
   executorHarness : Option Harness := none
   contributorHarnesses : List Harness := []
   reviewCoversHead : Bool := false
+  creatorPreflightProject : Bool := false
+  masterPathTarget : Bool := false
   deriving Repr, DecidableEq, Inhabited
 
 /-- Pure separation-of-duties predicate: non-human executors cannot approve contributor work. -/
@@ -164,6 +169,8 @@ def missingFacts (a : Action) (f : Facts) : List String :=
       (if f.reviewCoversHead then [] else ["reviewCoversHead"])
   | .publicPushSanitization =>
     if f.sanitizedPassed then [] else ["sanitizedPassed"]
+  | .creatorMasterWrite =>
+    if f.creatorPreflightProject && f.masterPathTarget then ["mastersReadOnly"] else []
 
 /-- An action is allowed iff no required facts are missing. -/
 def allowed (a : Action) (f : Facts) : Bool :=
@@ -182,6 +189,8 @@ def decide (a : Action) (f : Facts) : Decision :=
     | .publicPushSanitization => .deny
     | .prApproveOrMerge =>
       if nonHumanContributorConflict f then .deny else .forceAsk
+    | .creatorMasterWrite =>
+      if f.creatorPreflightProject && f.masterPathTarget then .deny else .forceAsk
     | _ => .forceAsk
 
 theorem allowed_iff_no_missing (a : Action) (f : Facts) :
@@ -206,6 +215,9 @@ theorem decide_allow_iff_no_missing (a : Action) (f : Facts) :
       · have hcf : nonHumanContributorConflict f = false := by
           cases h : nonHumanContributorConflict f <;> simp_all
         simp [hcf]
+    | creatorMasterWrite =>
+      cases hp : f.creatorPreflightProject <;> cases hm : f.masterPathTarget <;>
+        simp [missingFacts, hp, hm] at h ⊢
     | _ => simp
 
 theorem forcePush_requires_human_or_recoverable (f : Facts) :
@@ -495,7 +507,9 @@ theorem decide_deny_iff (a : Action) (f : Facts) :
       (a = .commitPush ∧ f.repoIsPublic = true ∧ f.betterleaksPassed = false) ∨
       (a = .deploy ∧ f.betterleaksPassed = false) ∨
       (a = .publicPushSanitization ∧ f.sanitizedPassed = false) ∨
-      (a = .prApproveOrMerge ∧ nonHumanContributorConflict f = true) := by
+      (a = .prApproveOrMerge ∧ nonHumanContributorConflict f = true) ∨
+      (a = .creatorMasterWrite ∧ f.creatorPreflightProject = true ∧
+        f.masterPathTarget = true) := by
   cases a with
   | commitPush =>
     unfold decide missingFacts
@@ -532,12 +546,18 @@ theorem decide_deny_iff (a : Action) (f : Facts) :
       · intro hc
         exact prApproveOrMerge_with_conflict_denies f hc
     simpa using hiff
+  | creatorMasterWrite =>
+    unfold decide missingFacts
+    cases f.creatorPreflightProject <;> cases f.masterPathTarget <;> simp
 
 theorem default_facts_allow_iff (a : Action) :
-    decide a {} = .allow ↔ a = .readOnly ∨ a = .mcpReduce ∨ a = .commitPush := by
+    decide a {} = .allow ↔
+      a = .readOnly ∨ a = .mcpReduce ∨ a = .commitPush ∨ a = .creatorMasterWrite := by
   cases a with
   | prApproveOrMerge =>
     simp [decide, missingFacts, nonHumanContributorConflict]
+  | creatorMasterWrite =>
+    simp [decide, missingFacts]
   | _ => simp [decide, missingFacts]
 
 theorem readOnly_always_allowed (f : Facts) :
@@ -655,5 +675,37 @@ theorem public_commitPush_with_hygiene_and_intact_allows (f : Facts) :
   intro hbl hsan hanon hintact
   unfold decide missingFacts
   cases f.repoIsPublic <;> cases f.testFilesChanged <;> simp [hbl, hsan, hanon, hintact]
+
+theorem creatorMasterWrite_unconditional_deny (f : Facts)
+    (hproj : f.creatorPreflightProject = true)
+    (hmaster : f.masterPathTarget = true) :
+    decide .creatorMasterWrite f = .deny := by
+  unfold decide missingFacts
+  simp [hproj, hmaster]
+
+theorem creatorMasterWrite_without_project_marker_allows (f : Facts)
+    (hproj : f.creatorPreflightProject = false) :
+    decide .creatorMasterWrite f = .allow := by
+  unfold decide missingFacts
+  simp [hproj]
+
+theorem creatorMasterWrite_without_masters_target_allows (f : Facts)
+    (hmaster : f.masterPathTarget = false) :
+    decide .creatorMasterWrite f = .allow := by
+  unfold decide missingFacts
+  simp [hmaster]
+
+theorem creatorMasterWrite_requires_both_scope_and_path (f : Facts) :
+    allowed .creatorMasterWrite f = true ↔
+      f.creatorPreflightProject = false ∨ f.masterPathTarget = false := by
+  unfold allowed missingFacts
+  cases f.creatorPreflightProject <;> cases f.masterPathTarget <;> simp
+
+theorem humanApproved_creatorMasterWrite_still_denies (f : Facts)
+    (hproj : f.creatorPreflightProject = true)
+    (hmaster : f.masterPathTarget = true) :
+    decide .creatorMasterWrite { f with humanApproved := true } = .deny := by
+  unfold decide missingFacts
+  simp [hproj, hmaster]
 
 end PolicyGuard

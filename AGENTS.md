@@ -5,7 +5,7 @@ Operational guide for contributors and AI agents working on `policy-guard`.
 ## Architecture & Source of Truth
 
 - `PolicyGuard.lean` is the authoritative formal specification:
-  - 13 `Action` variants: `commitPush`, `forcePush`, `historyRewrite`, `deploy`, `externalPublish`, `destructiveDelete`, `secretExport`, `paidAction`, `mcpAdd`, `mcpReduce`, `readOnly`, `prApproveOrMerge`, `publicPushSanitization`.
+  - 14 `Action` variants: `commitPush`, `forcePush`, `historyRewrite`, `deploy`, `externalPublish`, `destructiveDelete`, `secretExport`, `paidAction`, `mcpAdd`, `mcpReduce`, `readOnly`, `prApproveOrMerge`, `publicPushSanitization`, `creatorMasterWrite`.
   - 3 `Decision` outcomes: `allow`, `forceAsk` (JSON: `force_ask`), `deny`.
   - `recoverable : Bool` only satisfies `forcePush`, `historyRewrite`, and `destructiveDelete`. External side effects (`deploy`, `externalPublish`, `secretExport`, `paidAction`, `mcpAdd`) ALWAYS require `humanApproved`.
   - Hard `deny` triggers when `missingFacts` is non-empty for:
@@ -15,7 +15,10 @@ Operational guide for contributors and AI agents working on `policy-guard`.
     - `prApproveOrMerge` when a non-human `executorHarness` is in
       `contributorHarnesses` (`executorHarness = .human` is the explicit
       break-glass exception)
-- `CheckAxioms.lean` and `CheckPropertiesAxioms.lean` verify all 67 kernel theorems and 35
+    - `creatorMasterWrite` when `creatorPreflightProject = true` and
+      `masterPathTarget = true` (unconditional deny; `humanApproved` and
+      `recoverable` do not bypass)
+- `CheckAxioms.lean` and `CheckPropertiesAxioms.lean` verify all 72 kernel theorems and 36
   compositional properties theorems depend only on the Lean standard allowlist (`propext`,
   `Classical.choice`, `Quot.sound`) — zero `sorryAx`, zero custom axioms (CI enforces 100%
   coverage of every `theorem` in `PolicyGuard.lean` and `PolicyGuardProperties.lean`).
@@ -24,7 +27,7 @@ Operational guide for contributors and AI agents working on `policy-guard`.
   - Exit `1`: `allowed = false` (`"decision":"force_ask"` or `"deny"`)
   - Exit `2`: invocation or argument error (fail-closed)
 - `policy-guard.rs`: std-only Rust (`edition 2024`, `#![forbid(unsafe_code)]`, `#![deny(warnings)]`) CLI wrapper over `policy-guard-lean` with repository/hygiene inspection. Same exit codes (`0` / `1` / `2`).
-- `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary. Reads hook JSON on stdin, emits `{"decision":"allow"|"force_ask"|"deny",...}` on stdout, and exits `0` per hook protocol (failing closed to `force_ask` on malformed or unreadable stdin).
+- `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary. Reads hook JSON on stdin, emits `{"decision":"allow"|"force_ask"|"deny",...}` on stdout, and exits `0` per hook protocol (failing closed to `force_ask` on malformed or unreadable stdin). It detects creator-preflight projects by requiring a real `meta/project.okf.yaml` with `type: Project` and `generated.by: "creator-preflight"` before hard-denying writes/deletes under that project's `masters/` directory, so unrelated projects using a generic `masters/` name are not blocked.
 
 ## Domain Glossary
 
@@ -36,6 +39,7 @@ Operational guide for contributors and AI agents working on `policy-guard`.
 | Local reversible override | `recoverable` (`--recoverable`) | `reversible`, `safe_retry`, `soft_delete` | `PolicyGuard.lean` / `Main.lean` |
 | Human approval fact | `humanApproved` (`--human-approved`) | `approved`, `confirmed`, `user_ok` | `PolicyGuard.lean` / `Main.lean` |
 | Cross-harness SoD inputs | `executorHarness`, `contributorHarnesses` | `reviewer_harness`, `author_harness`, `actor` | `PolicyGuard.lean` / `Main.lean` |
+| Creator master write protection | `creatorMasterWrite`, `creatorPreflightProject`, `masterPathTarget`, `mastersReadOnly` | `masters_delete`, `write_block`, `protected_dir` | `PolicyGuard.lean` / `Main.lean` / `agy-policy-hook.rs` |
 
 ## Mandatory Verification Before Pushing
 

@@ -67,3 +67,8 @@ import PolicyGuard
 #print axioms PolicyGuard.publicPushSanitization_sanitized_allows
 #print axioms PolicyGuard.private_commitPush_no_test_change_allows
 #print axioms PolicyGuard.public_commitPush_with_hygiene_and_intact_allows
+#print axioms PolicyGuard.creatorMasterWrite_unconditional_deny
+#print axioms PolicyGuard.creatorMasterWrite_without_project_marker_allows
+#print axioms PolicyGuard.creatorMasterWrite_without_masters_target_allows
+#print axioms PolicyGuard.creatorMasterWrite_requires_both_scope_and_path
+#print axioms PolicyGuard.humanApproved_creatorMasterWrite_still_denies

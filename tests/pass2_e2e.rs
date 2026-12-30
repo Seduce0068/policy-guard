@@ -515,6 +515,41 @@ fn lean_kernel_enforces_privilege_isolation_and_fail_closed() {
         "stdout={stdout_secret}"
     );
 
+    // creator-preflight masters/ writes hard-deny even with human approval or recoverable
+    let out_master = Command::new(&bin)
+        .args([
+            "--action",
+            "creatorMasterWrite",
+            "--creator-preflight-project",
+            "--masters-path-target",
+            "--human-approved",
+            "--recoverable",
+        ])
+        .output()
+        .expect("run lean binary");
+    assert_eq!(out_master.status.code(), Some(1));
+    let stdout_master = String::from_utf8_lossy(&out_master.stdout);
+    assert!(
+        stdout_master.contains("\"decision\":\"deny\""),
+        "stdout={stdout_master}"
+    );
+    assert!(
+        stdout_master.contains("mastersReadOnly"),
+        "stdout={stdout_master}"
+    );
+
+    // Without both creator-project scope and masters-path fact the action stays allowed
+    let out_master_scope_missing = Command::new(&bin)
+        .args(["--action", "creatorMasterWrite", "--masters-path-target"])
+        .output()
+        .expect("run lean binary");
+    assert_eq!(out_master_scope_missing.status.code(), Some(0));
+    let stdout_scope_missing = String::from_utf8_lossy(&out_master_scope_missing.stdout);
+    assert!(
+        stdout_scope_missing.contains("\"decision\":\"allow\""),
+        "stdout={stdout_scope_missing}"
+    );
+
     // unknown flag fails closed with exit code 2
     let out_bad = Command::new(&bin)
         .args(["--action", "readOnly", "--bogus-flag"])

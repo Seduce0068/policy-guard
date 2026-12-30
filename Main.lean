@@ -33,7 +33,7 @@ private def usage : String :=
     , "Actions:"
     , "  commitPush, forcePush, historyRewrite, deploy, externalPublish,"
     , "  destructiveDelete, secretExport, paidAction, mcpAdd, mcpReduce, readOnly,"
-    , "  prApproveOrMerge, publicPushSanitization"
+    , "  prApproveOrMerge, publicPushSanitization, creatorMasterWrite"
     , "Flags:"
     , "  --public"
     , "  --betterleaks-passed"
@@ -47,6 +47,8 @@ private def usage : String :=
     , "  --contributor-harness <name> Repeatable canonical PR contributor harness"
     , "  --review-covers-head"
     , "  --recoverable"
+    , "  --creator-preflight-project"
+    , "  --masters-path-target"
     ]
 
 private inductive ParseResult where
@@ -92,6 +94,10 @@ private def parseArgs (args : List String) (act : Option Action) (facts : Facts)
   | "--review-covers-head" :: rest =>
     parseArgs rest act { facts with reviewCoversHead := true }
   | "--recoverable" :: rest => parseArgs rest act { facts with recoverable := true }
+  | "--creator-preflight-project" :: rest =>
+    parseArgs rest act { facts with creatorPreflightProject := true }
+  | "--masters-path-target" :: rest =>
+    parseArgs rest act { facts with masterPathTarget := true }
   | flag :: _ => .error s!"unknown flag: {flag}"
 
 def main (args : List String) : IO UInt32 := do

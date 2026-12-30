@@ -35,7 +35,9 @@ def EvidenceLe (f1 f2 : Facts) : Prop :=
   (f1.recoverable = true → f2.recoverable = true) ∧
   f1.executorHarness = f2.executorHarness ∧
   f1.contributorHarnesses = f2.contributorHarnesses ∧
-  (f1.reviewCoversHead = true → f2.reviewCoversHead = true)
+  (f1.reviewCoversHead = true → f2.reviewCoversHead = true) ∧
+  f1.creatorPreflightProject = f2.creatorPreflightProject ∧
+  f1.masterPathTarget = f2.masterPathTarget
 
 /-- Monotone partial order on risk-trigger facts with fixed safety evidence. -/
 def RiskLe (f1 f2 : Facts) : Prop :=
@@ -50,7 +52,9 @@ def RiskLe (f1 f2 : Facts) : Prop :=
   f1.recoverable = f2.recoverable ∧
   f1.executorHarness = f2.executorHarness ∧
   f1.contributorHarnesses = f2.contributorHarnesses ∧
-  f1.reviewCoversHead = f2.reviewCoversHead
+  f1.reviewCoversHead = f2.reviewCoversHead ∧
+  f1.creatorPreflightProject = f2.creatorPreflightProject ∧
+  (f1.masterPathTarget = true → f2.masterPathTarget = true)
 
 /-- Canonical set of missing-fact names emitted by `missingFacts`. -/
 def knownFactNames : List String :=
@@ -64,6 +68,7 @@ def knownFactNames : List String :=
   , "contributorHarnesses"
   , "contributorExclusion"
   , "reviewCoversHead"
+  , "mastersReadOnly"
   ]
 
 /-! ### 1. Decision Severity Lattice & Merge Laws -/
@@ -201,7 +206,8 @@ theorem decideChain_not_allow_if_mem_missing (actions : List Action) (f : Facts)
 theorem evidence_monotone_allowed (a : Action) (f1 f2 : Facts)
     (hle : EvidenceLe f1 f2) (hallow : allowed a f1 = true) :
     allowed a f2 = true := by
-  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev⟩
+  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev,
+    hproj, hmaster⟩
   cases a with
   | commitPush =>
     unfold allowed missingFacts at hallow ⊢
@@ -249,12 +255,17 @@ theorem evidence_monotone_allowed (a : Action) (f1 f2 : Facts)
   | publicPushSanitization =>
     unfold allowed missingFacts at hallow ⊢
     cases hs1 : f1.sanitizedPassed <;> simp_all
+  | creatorMasterWrite =>
+    unfold allowed missingFacts at hallow ⊢
+    rw [← hproj, ← hmaster]
+    exact hallow
 
 theorem evidence_antitone_severity (a : Action) (f1 f2 : Facts)
     (hle : EvidenceLe f1 f2) :
     decisionSeverity (decide a f2) ≤ decisionSeverity (decide a f1) := by
   have hle_orig : EvidenceLe f1 f2 := hle
-  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev⟩
+  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev,
+    hproj, hmaster⟩
   cases a with
   | commitPush =>
     unfold decide missingFacts
@@ -311,11 +322,16 @@ theorem evidence_antitone_severity (a : Action) (f1 f2 : Facts)
     unfold decide missingFacts
     cases hs1 : f1.sanitizedPassed <;> cases hs2 : f2.sanitizedPassed <;>
       simp_all [decisionSeverity]
+  | creatorMasterWrite =>
+    unfold decide missingFacts
+    rw [← hproj, ← hmaster]
+    exact Nat.le_refl _
 
 theorem risk_antitone_allowed (a : Action) (f1 f2 : Facts)
     (hle : RiskLe f1 f2) (hallow : allowed a f2 = true) :
     allowed a f1 = true := by
-  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev⟩
+  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev,
+    hproj, hmaster⟩
   cases a with
   | commitPush =>
     unfold allowed missingFacts at hallow ⊢
@@ -348,11 +364,17 @@ theorem risk_antitone_allowed (a : Action) (f1 f2 : Facts)
     unfold allowed missingFacts at hallow ⊢
     rw [hs]
     exact hallow
+  | creatorMasterWrite =>
+    unfold allowed missingFacts at hallow ⊢
+    cases h1 : f1.creatorPreflightProject <;> cases h2 : f2.creatorPreflightProject <;>
+      cases m1 : f1.masterPathTarget <;> cases m2 : f2.masterPathTarget <;>
+      simp_all
 
 theorem risk_monotone_severity (a : Action) (f1 f2 : Facts)
     (hle : RiskLe f1 f2) :
     decisionSeverity (decide a f1) ≤ decisionSeverity (decide a f2) := by
-  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev⟩
+  rcases hle with ⟨hp, htf, hb, hs, hau, ht, he, hhu, hr, hexec, hcontrib, hrev,
+    hproj, hmaster⟩
   cases a with
   | commitPush =>
     unfold decide missingFacts
@@ -385,6 +407,11 @@ theorem risk_monotone_severity (a : Action) (f1 f2 : Facts)
     unfold decide missingFacts
     rw [hs]
     exact Nat.le_refl _
+  | creatorMasterWrite =>
+    unfold decide missingFacts
+    cases h1 : f1.creatorPreflightProject <;> cases h2 : f2.creatorPreflightProject <;>
+      cases m1 : f1.masterPathTarget <;> cases m2 : f2.masterPathTarget <;>
+      simp_all [decisionSeverity]
 
 /-! ### 4. Privilege Isolation & Non-Interference -/
 
@@ -411,6 +438,12 @@ theorem humanApproved_noninterference_prApproveOrMerge (f : Facts) (ha : Bool) :
   unfold decide missingFacts
   simp [nonHumanContributorConflict, contributorExclusion]
 
+theorem humanApproved_noninterference_creatorMasterWrite (f : Facts) (ha : Bool) :
+    decide .creatorMasterWrite { f with humanApproved := ha } =
+      decide .creatorMasterWrite f := by
+  unfold decide missingFacts
+  cases f.creatorPreflightProject <;> cases f.masterPathTarget <;> simp
+
 theorem recoverable_noninterference_strict_actions (a : Action) (f : Facts) (rec : Bool)
     (hstrict : a ≠ .forcePush ∧ a ≠ .historyRewrite ∧ a ≠ .destructiveDelete) :
     decide a { f with recoverable := rec } = decide a f := by
@@ -419,14 +452,16 @@ theorem recoverable_noninterference_strict_actions (a : Action) (f : Facts) (rec
   | historyRewrite => exact absurd rfl hstrict.2.1
   | destructiveDelete => exact absurd rfl hstrict.2.2
   | commitPush | deploy | externalPublish | secretExport | paidAction
-  | mcpAdd | mcpReduce | readOnly | prApproveOrMerge | publicPushSanitization =>
+  | mcpAdd | mcpReduce | readOnly | prApproveOrMerge | publicPushSanitization
+  | creatorMasterWrite =>
     rfl
 
 /-! ### 5. Missing-Facts Integrity, Exhaustiveness & Equivalence Classes -/
 
 theorem missingFacts_nodup (a : Action) (f : Facts) :
     (missingFacts a f).Nodup := by
-  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, rec, exec, contrib, rev⟩
+  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, rec, exec, contrib, rev,
+    proj, master⟩
   cases a with
   | commitPush =>
     unfold missingFacts
@@ -456,11 +491,15 @@ theorem missingFacts_nodup (a : Action) (f : Facts) :
   | publicPushSanitization =>
     unfold missingFacts
     cases san <;> simp
+  | creatorMasterWrite =>
+    unfold missingFacts
+    cases proj <;> cases master <;> simp
 
 theorem missingFacts_mem_knownFactNames (a : Action) (f : Facts) (m : String)
     (hm : m ∈ missingFacts a f) :
     m ∈ knownFactNames := by
-  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, rec, exec, contrib, rev⟩
+  rcases f with ⟨pub, bl, san, anon, tst, tfc, exp, hum, rec, exec, contrib, rev,
+    proj, master⟩
   cases a with
   | commitPush =>
     unfold missingFacts at hm
@@ -501,11 +540,18 @@ theorem missingFacts_mem_knownFactNames (a : Action) (f : Facts) (m : String)
     cases san <;>
       (simp [knownFactNames] at hm ⊢;
         repeat (first | assumption | simp | (rcases hm with rfl | hm)))
+  | creatorMasterWrite =>
+    unfold missingFacts at hm
+    cases proj <;> cases master <;>
+      (simp [knownFactNames] at hm ⊢;
+        repeat (first | assumption | simp | (rcases hm with rfl | hm)))
 
-theorem hard_deny_only_on_hygiene_or_sod_actions (a : Action) (f : Facts)
+theorem hard_deny_only_on_declared_hard_deny_actions (a : Action) (f : Facts)
     (hdeny : decide a f = .deny) :
     a = .commitPush ∨ a = .deploy ∨ a = .publicPushSanitization ∨
-      (a = .prApproveOrMerge ∧ nonHumanContributorConflict f = true) := by
+      (a = .prApproveOrMerge ∧ nonHumanContributorConflict f = true) ∨
+      (a = .creatorMasterWrite ∧ f.creatorPreflightProject = true ∧
+        f.masterPathTarget = true) := by
   cases a with
   | commitPush => exact Or.inl rfl
   | deploy => exact Or.inr (Or.inl rfl)
@@ -521,10 +567,14 @@ theorem hard_deny_only_on_hygiene_or_sod_actions (a : Action) (f : Facts)
     simp [decide, missingFacts] at hdeny
   | prApproveOrMerge =>
     by_cases hc : nonHumanContributorConflict f = true
-    · exact Or.inr (Or.inr (Or.inr ⟨rfl, hc⟩))
+    · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, hc⟩)))
     · have hcf : nonHumanContributorConflict f = false := by
         cases h : nonHumanContributorConflict f <;> simp_all
       exact (prApproveOrMerge_conflict_false_not_deny f hcf hdeny).elim
+  | creatorMasterWrite =>
+    unfold decide missingFacts at hdeny
+    cases hp : f.creatorPreflightProject <;> cases hm : f.masterPathTarget <;>
+      simp [hp, hm] at hdeny ⊢
 
 theorem recoverable_actions_equiv (f : Facts) :
     decide .forcePush f = decide .destructiveDelete f ∧
