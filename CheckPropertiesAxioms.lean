@@ -32,6 +32,7 @@ import PolicyGuardProperties
 #print axioms PolicyGuard.Properties.recoverable_noninterference_strict_actions
 #print axioms PolicyGuard.Properties.missingFacts_nodup
 #print axioms PolicyGuard.Properties.missingFacts_mem_knownFactNames
-#print axioms PolicyGuard.Properties.hard_deny_only_on_hygiene_or_sod_actions
+#print axioms PolicyGuard.Properties.hard_deny_only_on_declared_hard_deny_actions
 #print axioms PolicyGuard.Properties.recoverable_actions_equiv
 #print axioms PolicyGuard.Properties.human_only_actions_equiv
+#print axioms PolicyGuard.Properties.humanApproved_noninterference_creatorMasterWrite

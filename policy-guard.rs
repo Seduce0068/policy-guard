@@ -44,6 +44,8 @@ struct CliConfig {
     pr_author_harness: Option<String>,
     contributor_harnesses: Vec<String>,
     review_covers_head: bool,
+    creator_preflight_project: bool,
+    masters_path_target: bool,
     help: bool,
 }
 
@@ -61,6 +63,8 @@ struct CollectedFacts {
     executor_harness: Option<String>,
     contributor_harnesses: Vec<String>,
     review_covers_head: bool,
+    creator_preflight_project: bool,
+    masters_path_target: bool,
     notes: Vec<String>,
 }
 
@@ -72,7 +76,7 @@ Usage: policy-guard --action <name> [options]
 Actions:
   commitPush, forcePush, historyRewrite, deploy, externalPublish,
   destructiveDelete, secretExport, paidAction, mcpAdd, mcpReduce, readOnly,
-  prApproveOrMerge, publicPushSanitization
+  prApproveOrMerge, publicPushSanitization, creatorMasterWrite
 
 Options:
   --action <name>          Action to evaluate (required)
@@ -91,6 +95,8 @@ Options:
   --pr-author-harness <name> PR author harness (added to contributor set)
   --contributor-harness <name> Repeatable canonical contributor harness
   --review-covers-head     Assert review coverage matches current HEAD
+  --creator-preflight-project  Assert target project has creator-preflight marker
+  --masters-path-target    Assert protected masters/ path is targeted
   -h, --help               Show this help message"
     );
 }
@@ -175,6 +181,8 @@ where
                 cfg.contributor_harnesses.push(parse_canonical_harness(&val)?);
             }
             "--review-covers-head" => cfg.review_covers_head = true,
+            "--creator-preflight-project" => cfg.creator_preflight_project = true,
+            "--masters-path-target" => cfg.masters_path_target = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -1119,6 +1127,8 @@ fn run() -> Result<i32, String> {
         executor_harness: cfg.executor_harness.clone(),
         contributor_harnesses: effective_contributors(&cfg),
         review_covers_head: cfg.review_covers_head,
+        creator_preflight_project: cfg.creator_preflight_project,
+        masters_path_target: cfg.masters_path_target,
         notes: Vec::new(),
     };
 
@@ -1176,6 +1186,12 @@ fn run() -> Result<i32, String> {
     if facts.recoverable {
         cmd.arg("--recoverable");
     }
+    if facts.creator_preflight_project {
+        cmd.arg("--creator-preflight-project");
+    }
+    if facts.masters_path_target {
+        cmd.arg("--masters-path-target");
+    }
 
     let lean_start = Instant::now();
     let output = cmd
@@ -1221,7 +1237,7 @@ fn run() -> Result<i32, String> {
         .join(",");
 
     println!(
-        "{{\"decision\":\"{}\",\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{},\"recoverable\":{},\"executor_harness\":{},\"contributor_harnesses\":[{}],\"review_covers_head\":{}}},\"notes\":[{}]}}",
+        "{{\"decision\":\"{}\",\"allowed\":{},\"missing_facts\":[{}],\"action\":\"{}\",\"latency_ms\":{:.3},\"lean_latency_ms\":{:.3},\"facts\":{{\"repo_is_public\":{},\"betterleaks_passed\":{},\"sanitized_passed\":{},\"author_anonymous\":{},\"tests_passed\":{},\"test_files_changed\":{},\"expectations_intact\":{},\"human_approved\":{},\"recoverable\":{},\"executor_harness\":{},\"contributor_harnesses\":[{}],\"review_covers_head\":{},\"creator_preflight_project\":{},\"masters_path_target\":{}}},\"notes\":[{}]}}",
         escape_json(&decision),
         is_allowed,
         missing_json,
@@ -1240,6 +1256,8 @@ fn run() -> Result<i32, String> {
         executor_json,
         contributors_json,
         facts.review_covers_head,
+        facts.creator_preflight_project,
+        facts.masters_path_target,
         notes_json
     );
 
@@ -1429,6 +1447,27 @@ mod tests {
 
         assert!(parse_args(["--unknown"].map(String::from)).is_err());
         assert!(parse_args(["--action"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn parses_creator_master_write_scope_flags() {
+        let cfg = parse_args(
+            [
+                "--action",
+                "creatorMasterWrite",
+                "--creator-preflight-project",
+                "--masters-path-target",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cfg.action.as_deref(), Some("creatorMasterWrite"));
+        assert!(cfg.creator_preflight_project);
+        assert!(cfg.masters_path_target);
+
+        let default_cfg = parse_args(["--action", "creatorMasterWrite"].map(String::from)).unwrap();
+        assert!(!default_cfg.creator_preflight_project);
+        assert!(!default_cfg.masters_path_target);
     }
 
     #[test]

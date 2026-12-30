@@ -125,6 +125,9 @@ jobs:
           check_mutant_fails "weaken-deploy-betterleaks-deny" \
             'if !f.betterleaksPassed then \.deny else \.forceAsk' \
             '.forceAsk'
+          check_mutant_fails "weaken-creator-master-write-deny" \
+            'if f.creatorPreflightProject && f.masterPathTarget then \.deny else \.forceAsk' \
+            '.forceAsk'
 
       - name: Deterministic CLI Smoke Tests (policy-guard-lean)
         run: |
@@ -248,6 +251,17 @@ jobs:
 
           # 16. public commitPush with full hygiene flags is allowed (exit 0)
           out="$("$BIN" --action commitPush --public --betterleaks-passed --sanitized-passed --author-anonymous)"
+          test "$out" = "$ALLOW_JSON"
+
+          # 16b. creatorMasterWrite hard-denies only when both scope facts are true
+          set +e
+          out="$("$BIN" --action creatorMasterWrite --creator-preflight-project --masters-path-target --human-approved)"
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+          echo "$out" | grep -q '"decision":"deny"'
+          echo "$out" | grep -q '"mastersReadOnly"'
+          out="$("$BIN" --action creatorMasterWrite --masters-path-target)"
           test "$out" = "$ALLOW_JSON"
 
           # 17. --help / -h returns exit code 0

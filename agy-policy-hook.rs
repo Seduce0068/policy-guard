@@ -6,7 +6,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -338,6 +338,13 @@ impl HookDecision {
 struct Segment {
     tokens: Vec<String>,
     redirect_targets: Vec<String>,
+    write_redirect_targets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParserRedirect {
+    value: String,
+    is_write: bool,
 }
 
 fn decode_ansi_c_quote_bytes(chars: &[char], start: usize) -> (Vec<u8>, usize) {
@@ -418,12 +425,12 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut segments: Vec<Segment> = Vec::new();
     let mut current_tokens: Vec<String> = Vec::new();
-    let mut current_redirects: Vec<String> = Vec::new();
+    let mut current_redirects: Vec<ParserRedirect> = Vec::new();
     let mut current_tok = String::new();
     let mut pending_ansi_bytes: Vec<u8> = Vec::new();
     let mut in_token = false;
     let mut tok_had_quotes = false;
-    let mut skip_next_redirect_target = false;
+    let mut skip_next_redirect_target: Option<bool> = None;
     let mut in_single = false;
     let mut in_double = false;
     let mut i = 0;
@@ -438,31 +445,42 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                      pending: &mut Vec<u8>,
                      active: &mut bool,
                      had_quotes: &mut bool,
-                     skip_redir: &mut bool,
+                     skip_redir: &mut Option<bool>,
                      tokens: &mut Vec<String>,
-                     redirects: &mut Vec<String>| {
+                     redirects: &mut Vec<ParserRedirect>| {
         flush_ansi(tok, pending);
         if *active || !tok.is_empty() {
             let val = std::mem::take(tok);
             *active = false;
             *had_quotes = false;
-            if *skip_redir {
-                *skip_redir = false;
-                redirects.push(val);
+            if let Some(is_write) = *skip_redir {
+                *skip_redir = None;
+                redirects.push(ParserRedirect { value: val, is_write });
             } else {
                 tokens.push(val);
             }
         }
     };
     let flush_seg = |tokens: &mut Vec<String>,
-                     redirects: &mut Vec<String>,
-                     skip_redir: &mut bool,
+                     redirects: &mut Vec<ParserRedirect>,
+                     skip_redir: &mut Option<bool>,
                      segments: &mut Vec<Segment>| {
-        *skip_redir = false;
+        *skip_redir = None;
         if !tokens.is_empty() || !redirects.is_empty() {
+            let redirect_targets: Vec<String> = redirects
+                .iter()
+                .map(|r| r.value.clone())
+                .collect();
+            let write_redirect_targets: Vec<String> = redirects
+                .iter()
+                .filter(|r| r.is_write)
+                .map(|r| r.value.clone())
+                .collect();
+            redirects.clear();
             segments.push(Segment {
                 tokens: std::mem::take(tokens),
-                redirect_targets: std::mem::take(redirects),
+                redirect_targets,
+                write_redirect_targets,
             });
         }
     };
@@ -587,7 +605,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 } else {
                     i += 2;
                 }
-                skip_next_redirect_target = true;
+                skip_next_redirect_target = Some(true);
             }
             '&' => {
                 flush_tok(
@@ -657,6 +675,13 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                         &mut current_redirects,
                     );
                 }
+                let is_write = if c == '>' {
+                    !(i + 1 < chars.len() && chars[i + 1] == '&')
+                } else {
+                    i + 1 < chars.len()
+                        && chars[i + 1] == '>'
+                        && !(i + 2 < chars.len() && chars[i + 2] == '>')
+                };
                 if c == '<' && i + 2 < chars.len() && chars[i + 1] == '<' && (chars[i + 2] == '<' || chars[i + 2] == '-') {
                     i += 3;
                 } else if i + 1 < chars.len()
@@ -669,7 +694,7 @@ fn split_shell_segments(cmd: &str) -> Vec<Segment> {
                 } else {
                     i += 1;
                 }
-                skip_next_redirect_target = true;
+                skip_next_redirect_target = Some(is_write);
             }
             '(' | ')' | '{' | '}' => {
                 flush_tok(
@@ -3111,6 +3136,571 @@ fn classify_command(tokens: &[String]) -> Vec<MatchedAction> {
     actions
 }
 
+const CREATOR_MASTER_MARKER_MAX_BYTES: u64 = 64 * 1024;
+
+fn yaml_scalar_value(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+        {
+            return &trimmed[1..trimmed.len() - 1];
+        }
+    }
+    trimmed
+}
+
+fn marker_identifies_creator_preflight(text: &str) -> bool {
+    let mut has_project_type = false;
+    let mut in_generated = false;
+    let mut generated_by_creator = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented {
+            in_generated = false;
+            if let Some(rest) = trimmed.strip_prefix("type:") {
+                if yaml_scalar_value(rest) == "Project" {
+                    has_project_type = true;
+                }
+            } else if trimmed == "generated:" || trimmed.starts_with("generated:") {
+                in_generated = true;
+            }
+        } else if in_generated
+            && let Some(rest) = trimmed.strip_prefix("by:")
+            && yaml_scalar_value(rest) == "creator-preflight"
+        {
+            generated_by_creator = true;
+        }
+    }
+    has_project_type && generated_by_creator
+}
+
+fn read_creator_marker_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > CREATOR_MASTER_MARKER_MAX_BYTES {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(CREATOR_MASTER_MARKER_MAX_BYTES + 1)
+        .read_to_string(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > CREATOR_MASTER_MARKER_MAX_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
+fn is_creator_preflight_project_root(dir: &Path) -> bool {
+    let meta = dir.join("meta");
+    let Ok(meta_info) = fs::symlink_metadata(&meta) else {
+        return false;
+    };
+    if !meta_info.file_type().is_dir() {
+        return false;
+    }
+    let Some(text) = read_creator_marker_file(&meta.join("project.okf.yaml")) else {
+        return false;
+    };
+    marker_identifies_creator_preflight(&text)
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(comp.as_os_str());
+            }
+        }
+    }
+    out
+}
+
+fn canonicalize_with_missing_tail(normalized: &Path) -> PathBuf {
+    let mut current = normalized.to_path_buf();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(&current) {
+            let mut out = canon;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = current.file_name().map(|n| n.to_os_string()) else {
+            return normalized.to_path_buf();
+        };
+        tail.push(name);
+        let Some(parent) = current.parent() else {
+            return normalized.to_path_buf();
+        };
+        if parent.as_os_str().is_empty() {
+            return normalized.to_path_buf();
+        }
+        current = parent.to_path_buf();
+    }
+}
+
+#[cfg(not(windows))]
+fn path_component_eq(a: &Component<'_>, b: &Component<'_>) -> bool {
+    a.as_os_str() == b.as_os_str()
+}
+
+#[cfg(windows)]
+fn path_component_eq(a: &Component<'_>, b: &Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Normal(x), Component::Normal(y)) => {
+            x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy())
+        }
+        _ => a.as_os_str() == b.as_os_str(),
+    }
+}
+
+fn path_starts_with_path(child: &Path, ancestor: &Path) -> bool {
+    let child_comps: Vec<Component<'_>> = child.components().collect();
+    let ancestor_comps: Vec<Component<'_>> = ancestor.components().collect();
+    if child_comps.len() < ancestor_comps.len() {
+        return false;
+    }
+    child_comps
+        .iter()
+        .zip(ancestor_comps.iter())
+        .all(|(a, b)| path_component_eq(a, b))
+}
+
+fn expand_home_token(token: &str) -> PathBuf {
+    if token == "~"
+        && let Some(home) = home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = token
+        .strip_prefix("~/")
+        .or_else(|| token.strip_prefix("~\\"))
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(token)
+}
+
+fn resolved_target_path(token: &str, cwd: &Path) -> Option<PathBuf> {
+    let token = token.trim();
+    if token.is_empty() || token == "-" {
+        return None;
+    }
+    let raw = expand_home_token(token);
+    let base = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        env::current_dir().ok()?.join(cwd)
+    };
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        base.join(raw)
+    };
+    Some(canonicalize_with_missing_tail(&lexical_normalize_path(
+        &joined,
+    )))
+}
+
+fn find_creator_project_root_for_target(target: &Path) -> Option<PathBuf> {
+    for ancestor in target.ancestors() {
+        if is_creator_preflight_project_root(ancestor) {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn target_is_protected_masters(token: &str, cwd: &Path) -> bool {
+    let Some(target) = resolved_target_path(token, cwd) else {
+        return false;
+    };
+    target.ancestors().any(|root| {
+        is_creator_preflight_project_root(root)
+            && path_starts_with_path(&target, &root.join("masters"))
+    })
+}
+
+fn operand_paths<'a>(
+    rest: &'a [String],
+    long_val_opts: &[&str],
+    short_val_opts: &[char],
+) -> Vec<&'a str> {
+    let mut operands = Vec::new();
+    let mut double_dash = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if !double_dash && a == "--" {
+            double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !double_dash && a.starts_with('-') && a != "-" {
+            if long_val_opts.contains(&a) || short_opt_consumes_next_arg(a, short_val_opts) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        operands.push(a);
+        i += 1;
+    }
+    operands
+}
+
+fn split_operands_and_target_dirs<'a>(
+    rest: &'a [String],
+    long_val_opts: &[&str],
+    short_val_opts: &[char],
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut operands = Vec::new();
+    let mut target_dirs = Vec::new();
+    let mut double_dash = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if !double_dash && a == "--" {
+            double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !double_dash && (a == "-t" || a == "--target-directory") {
+            if let Some(v) = rest.get(i + 1) {
+                target_dirs.push(v.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if !double_dash
+            && let Some(v) = a.strip_prefix("--target-directory=")
+        {
+            target_dirs.push(v);
+            i += 1;
+            continue;
+        }
+        if !double_dash && a.starts_with('-') && a != "-" {
+            if long_val_opts.contains(&a) || short_opt_consumes_next_arg(a, short_val_opts) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        operands.push(a);
+        i += 1;
+    }
+    (operands, target_dirs)
+}
+
+fn any_protected_master_target<'a, I>(tokens: I, cwd: &Path) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    tokens
+        .into_iter()
+        .any(|token| target_is_protected_masters(token, cwd))
+}
+
+fn destinations_for_copy_like<'a>(
+    operands: &[&'a str],
+    target_dirs: &[&'a str],
+) -> Vec<&'a str> {
+    if !target_dirs.is_empty() {
+        return target_dirs.to_vec();
+    }
+    if operands.len() >= 2 {
+        return vec![operands[operands.len() - 1]];
+    }
+    Vec::new()
+}
+
+fn sed_inplace_targets<'a>(rest: &'a [String]) -> Vec<&'a str> {
+    let mut in_place = false;
+    let mut has_script_opt = false;
+    let mut seen_script = false;
+    let mut files = Vec::new();
+    let mut double_dash = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if !double_dash && a == "--" {
+            double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !double_dash && a.starts_with('-') && a != "-" {
+            if a == "--in-place" || a.starts_with("--in-place=") {
+                in_place = true;
+                i += 1;
+                continue;
+            }
+            if a == "--expression" || a == "--file" {
+                has_script_opt = true;
+                i += 2;
+                continue;
+            }
+            if a.starts_with("--expression=") || a.starts_with("--file=") {
+                has_script_opt = true;
+                i += 1;
+                continue;
+            }
+            if short_opt_contains(a, 'e') || short_opt_contains(a, 'f') {
+                has_script_opt = true;
+                if short_opt_consumes_next_arg(a, &['e', 'f']) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if short_opt_contains(a, 'i') || a == "-i" {
+                in_place = true;
+            }
+            i += 1;
+            continue;
+        }
+        if !has_script_opt && !seen_script {
+            seen_script = true;
+        } else {
+            files.push(a);
+        }
+        i += 1;
+    }
+    if in_place { files } else { Vec::new() }
+}
+
+fn perl_inplace_targets<'a>(rest: &'a [String]) -> Vec<&'a str> {
+    let mut in_place = false;
+    let mut has_script_opt = false;
+    let mut seen_script = false;
+    let mut files = Vec::new();
+    let mut double_dash = false;
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if !double_dash && a == "--" {
+            double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !double_dash && a.starts_with('-') && a != "-" {
+            if a == "--in-place" || a.starts_with("--in-place=") {
+                in_place = true;
+                i += 1;
+                continue;
+            }
+            if a.starts_with("--") {
+                i += 1;
+                continue;
+            }
+            if short_opt_contains(a, 'i') {
+                in_place = true;
+            }
+            if short_opt_contains(a, 'e') || short_opt_contains(a, 'E') {
+                has_script_opt = true;
+            }
+            if short_opt_consumes_next_arg(a, &['e', 'E', 'M', 'I', 'm', 'x']) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if !has_script_opt && !seen_script {
+            seen_script = true;
+        } else {
+            files.push(a);
+        }
+        i += 1;
+    }
+    if in_place { files } else { Vec::new() }
+}
+
+fn git_protected_master_mutation(tokens: &[String], cwd: &Path) -> bool {
+    if tokens.is_empty() || basename(&tokens[0]) != "git" {
+        return false;
+    }
+    let rest = &tokens[1..];
+    let (Some(subcmd), sub_start, repo_override) = parse_git_subcommand(rest) else {
+        return false;
+    };
+    let sub_args = &rest[sub_start..];
+    let base = match repo_override.chdir {
+        Some(path) if path.is_absolute() => path,
+        Some(path) => cwd.join(path),
+        None => cwd.to_path_buf(),
+    };
+    match subcmd {
+        "rm" => {
+            if sub_args.iter().any(|a| {
+                a == "--cached"
+                    || a == "--dry-run"
+                    || short_opt_has_flag(a, 'n', &[])
+            }) {
+                return false;
+            }
+            let operands = operand_paths(sub_args, &["--pathspec-from-file"], &[]);
+            any_protected_master_target(operands, &base)
+        }
+        "mv" => {
+            let operands = operand_paths(sub_args, &["--pathspec-from-file"], &[]);
+            any_protected_master_target(operands, &base)
+        }
+        "restore" => {
+            let (long_val_opts, short_val_opts) = git_subcmd_value_opts("restore");
+            let staged = sub_args.iter().any(|a| {
+                a == "--staged" || short_opt_has_flag(a, 'S', short_val_opts)
+            });
+            let worktree_flag = sub_args.iter().any(|a| {
+                a == "--worktree" || short_opt_has_flag(a, 'W', short_val_opts)
+            });
+            if staged && !worktree_flag {
+                return false;
+            }
+            let operands = operand_paths(sub_args, long_val_opts, short_val_opts);
+            any_protected_master_target(operands, &base)
+        }
+        "checkout" => {
+            let (long_val_opts, short_val_opts) = git_subcmd_value_opts("checkout");
+            let operands = operand_paths(sub_args, long_val_opts, short_val_opts);
+            any_protected_master_target(operands, &base)
+        }
+        "clean" => {
+            let dry_run = sub_args.iter().any(|a| {
+                a == "--dry-run" || short_opt_has_flag(a, 'n', &[])
+            });
+            if dry_run {
+                return false;
+            }
+            let (long_val_opts, short_val_opts) = git_subcmd_value_opts("clean");
+            let operands = operand_paths(sub_args, long_val_opts, short_val_opts);
+            if operands.is_empty() {
+                let Some(base_path) = resolved_target_path(".", &base) else {
+                    return false;
+                };
+                return find_creator_project_root_for_target(&base_path).is_some();
+            }
+            any_protected_master_target(operands, &base)
+        }
+        _ => false,
+    }
+}
+
+fn segment_mutates_protected_masters(seg: &Segment, stripped: &[String], cwd: &Path) -> bool {
+    if any_protected_master_target(
+        seg.write_redirect_targets.iter().map(String::as_str),
+        cwd,
+    ) {
+        return true;
+    }
+    if stripped.is_empty() {
+        return false;
+    }
+    let cmd = basename(&stripped[0]);
+    let rest = &stripped[1..];
+    match cmd {
+        "rm" => any_protected_master_target(extract_rm_targets(stripped), cwd),
+        "unlink" | "rmdir" => {
+            any_protected_master_target(operand_paths(rest, &[], &[]), cwd)
+        }
+        "mv" => {
+            let (operands, target_dirs) =
+                split_operands_and_target_dirs(rest, &["--backup", "--suffix", "--context"], &['S']);
+            any_protected_master_target(operands.iter().copied().chain(target_dirs), cwd)
+        }
+        "cp" => {
+            let (operands, target_dirs) =
+                split_operands_and_target_dirs(rest, &["--backup", "--suffix", "--preserve", "--reflink", "--context"], &['S']);
+            let destinations = destinations_for_copy_like(&operands, &target_dirs);
+            any_protected_master_target(destinations, cwd)
+        }
+        "install" => {
+            let (operands, target_dirs) =
+                split_operands_and_target_dirs(rest, &["--backup", "--suffix", "--mode", "--owner", "--group", "--context"], &['m', 'o', 'g']);
+            let creates_directories = rest
+                .iter()
+                .any(|a| a == "--directory" || short_opt_contains(a, 'd'));
+            if creates_directories {
+                any_protected_master_target(operands.iter().copied().chain(target_dirs), cwd)
+            } else {
+                let destinations = destinations_for_copy_like(&operands, &target_dirs);
+                any_protected_master_target(destinations, cwd)
+            }
+        }
+        "ln" => {
+            let (operands, target_dirs) =
+                split_operands_and_target_dirs(rest, &["--backup", "--suffix", "--context"], &['S']);
+            let symbolic = rest
+                .iter()
+                .any(|a| a == "--symbolic" || short_opt_contains(a, 's'));
+            if symbolic {
+                let destinations = destinations_for_copy_like(&operands, &target_dirs);
+                any_protected_master_target(destinations, cwd)
+            } else {
+                any_protected_master_target(operands.iter().copied().chain(target_dirs), cwd)
+            }
+        }
+        "touch" => {
+            let operands = operand_paths(rest, &["--date", "--reference"], &['d', 'r', 't']);
+            any_protected_master_target(operands, cwd)
+        }
+        "mkdir" => {
+            let operands = operand_paths(rest, &["--mode", "--context"], &['m', 'Z']);
+            any_protected_master_target(operands, cwd)
+        }
+        "tee" => {
+            let operands = operand_paths(rest, &[], &[]);
+            any_protected_master_target(operands, cwd)
+        }
+        "truncate" => {
+            let operands = operand_paths(rest, &["--size", "--reference"], &['s', 'r']);
+            any_protected_master_target(operands, cwd)
+        }
+        "shred" => {
+            let operands = operand_paths(
+                rest,
+                &["--iterations", "--size", "--random-source"],
+                &['n', 's'],
+            );
+            any_protected_master_target(operands, cwd)
+        }
+        "dd" => any_protected_master_target(
+            rest.iter()
+                .filter_map(|a| a.strip_prefix("of=")),
+            cwd,
+        ),
+        "chmod" | "chown" | "chgrp" => {
+            let operands = operand_paths(
+                rest,
+                &["--reference", "--from", "--context"],
+                &[],
+            );
+            any_protected_master_target(operands.iter().skip(1).copied(), cwd)
+        }
+        "sed" => any_protected_master_target(sed_inplace_targets(rest), cwd),
+        "perl" => any_protected_master_target(perl_inplace_targets(rest), cwd),
+        "git" => git_protected_master_mutation(stripped, cwd),
+        _ => false,
+    }
+}
+
 fn is_dangerous_find_exec(exec_tokens: &[String], depth: u8) -> bool {
     if depth >= 4 {
         return true;
@@ -4617,6 +5207,28 @@ fn evaluate_cmdline(cmd_line: &str, initial_cwd: &Path, depth: u8) -> HookDecisi
             }
         }
         let stripped = strip_command_prefixes(&seg.tokens);
+        if segment_mutates_protected_masters(&seg, stripped, &current_cwd) {
+            let ctx = "[policy-guard/Lean4] 【拒否】creator-preflight プロジェクトの原本ディレクトリ masters/ 配下への書き込み・削除・移動は禁止されています（creatorMasterWrite）: 読み取り専用アクセスのみ許可されます";
+            let lean_dec = eval_lean_decision(
+                "creatorMasterWrite",
+                &["--creator-preflight-project", "--masters-path-target"],
+                ctx,
+            );
+            let dec = if lean_dec.kind == DecisionKind::Deny {
+                lean_dec
+            } else {
+                let lean_summary = lean_dec.reason.lines().next().unwrap_or("unknown");
+                HookDecision::deny(format!(
+                    "{ctx}（policy-guard-lean non-deny escalated to deny; fail-closed: {lean_summary}）",
+                ))
+            };
+            if dec.kind > best.kind {
+                best = dec;
+            }
+            if best.kind == DecisionKind::Deny {
+                return best;
+            }
+        }
         if stripped.is_empty() {
             continue;
         }
@@ -4981,6 +5593,8 @@ fn classify_reason_kind(dec: &HookDecision) -> &'static str {
         "malformed_json"
     } else if r.contains("missing CommandLine") {
         "missing_command_line"
+    } else if r.contains("creatorMasterWrite") {
+        "creator_master_write"
     } else if r.contains("publicPushSanitization") || r.contains("public push") {
         "public_push_sanitization"
     } else if r.contains("betterleaks") {
@@ -5111,6 +5725,134 @@ mod tests {
         assert!(classify_cmd_line("grep \"git push --force\" README.md").is_empty());
         assert!(classify_cmd_line("echo \"rm -rf / && git reset --hard\"").is_empty());
         assert!(classify_cmd_line("echo 'git filter-repo --force'").is_empty());
+    }
+
+    #[test]
+    fn creator_master_write_denies_only_opt_in_projects_and_masters_path_boundary() {
+        assert!(marker_identifies_creator_preflight(
+            "type: Project\ngenerated:\n  by: \"creator-preflight\"\n"
+        ));
+        assert!(marker_identifies_creator_preflight(
+            "type: \"Project\"\ngenerated:\n  by: creator-preflight\n"
+        ));
+        assert!(!marker_identifies_creator_preflight(
+            "type: Project\ngenerated:\n  by: \"other-tool\"\n"
+        ));
+        assert!(!marker_identifies_creator_preflight(
+            "type: Other\ngenerated:\n  by: \"creator-preflight\"\n"
+        ));
+
+        let project = make_creator_project("creator-masters-deny");
+        for cmd in [
+            "echo hi > masters/sub/original.psd",
+            "echo hi >> masters/sub/original.psd",
+            "rm masters/sub/original.psd",
+            "rm -rf masters",
+            "cp work/scratch.txt masters/new.psd",
+            "mv masters/sub/original.psd work/original.psd",
+            "touch masters/new.psd",
+            "mkdir masters/newdir",
+            "tee masters/log.txt",
+            "truncate -s 0 masters/sub/original.psd",
+            "sed -i 's/a/b/' masters/sub/original.psd",
+            "dd if=work/scratch.txt of=masters/out.txt",
+            "chmod 644 masters/sub/original.psd",
+            "git rm masters/sub/original.psd",
+            "git mv masters/sub/original.psd work/original.psd",
+            "git restore masters/sub/original.psd",
+            "git checkout -- masters/sub/original.psd",
+            "git clean -fd masters/sub",
+            "cd masters && touch new.psd",
+        ] {
+            let dec = evaluate_cmdline(cmd, &project, 0);
+            assert_eq!(
+                dec.kind,
+                DecisionKind::Deny,
+                "expected deny for: {cmd} (reason={})",
+                dec.reason
+            );
+            assert!(dec.reason.contains("creatorMasterWrite"), "{cmd}");
+            assert_eq!(classify_reason_kind(&dec), "creator_master_write", "{cmd}");
+        }
+
+        let git_c = format!("git -C '{}' rm masters/sub/original.psd", project.display());
+        assert_eq!(
+            evaluate_cmdline(&git_c, Path::new("/tmp"), 0).kind,
+            DecisionKind::Deny
+        );
+
+        for cmd in [
+            "cat masters/sub/original.psd",
+            "cat < masters/sub/original.psd",
+            "ls masters",
+            "grep -n master masters/sub/original.psd",
+            "cp masters/sub/original.psd work/copy.psd",
+            "echo hi > work/out.txt",
+            "sed -n 's/a/b/p' masters/sub/original.psd",
+            "tee work/log.txt",
+            "chmod 644 work/scratch.txt",
+            "git rm --cached masters/sub/original.psd",
+            "git restore --staged masters/sub/original.psd",
+            "git checkout -b feature",
+            "git status masters",
+        ] {
+            let dec = evaluate_cmdline(cmd, &project, 0);
+            assert_eq!(
+                dec.kind,
+                DecisionKind::Allow,
+                "expected allow for: {cmd} (reason={})",
+                dec.reason
+            );
+        }
+
+        fs::create_dir_all(project.join("masters2")).unwrap();
+        fs::create_dir_all(project.join("src").join("masters")).unwrap();
+        for cmd in [
+            "echo hi > masters2/out.txt",
+            "echo hi > src/masters/out.txt",
+        ] {
+            assert_eq!(
+                evaluate_cmdline(cmd, &project, 0).kind,
+                DecisionKind::Allow,
+                "path boundary false positive: {cmd}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../masters", project.join("work").join("link-masters"))
+                .unwrap();
+            let dec = evaluate_cmdline(
+                "echo hi > work/link-masters/out.txt",
+                &project,
+                0,
+            );
+            assert_eq!(dec.kind, DecisionKind::Deny);
+        }
+
+        let other = make_temp_dir("creator-masters-other-marker");
+        fs::create_dir_all(other.join("meta")).unwrap();
+        fs::create_dir_all(other.join("masters")).unwrap();
+        fs::write(
+            other.join("meta").join("project.okf.yaml"),
+            "type: Project\ngenerated:\n  by: \"not-creator-preflight\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_cmdline("echo hi > masters/out.txt", &other, 0).kind,
+            DecisionKind::Allow
+        );
+
+        let plain = make_temp_dir("creator-masters-plain");
+        fs::create_dir_all(plain.join("masters")).unwrap();
+        assert_eq!(
+            evaluate_cmdline("echo hi > masters/out.txt", &plain, 0).kind,
+            DecisionKind::Allow
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&other);
+        let _ = fs::remove_dir_all(&plain);
     }
 
     #[test]
@@ -5505,6 +6247,21 @@ mod tests {
         assert!(run_git(&dir, &["config", "user.email", "test@example.com"]).status.success());
         assert!(run_git(&dir, &["config", "user.name", "test"]).status.success());
         assert!(run_git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"]).status.success());
+        dir
+    }
+
+    fn make_creator_project(label: &str) -> PathBuf {
+        let dir = make_temp_dir(label);
+        fs::create_dir_all(dir.join("meta")).unwrap();
+        fs::create_dir_all(dir.join("masters").join("sub")).unwrap();
+        fs::create_dir_all(dir.join("work")).unwrap();
+        fs::write(
+            dir.join("meta").join("project.okf.yaml"),
+            "type: Project\nproject_id: \"test\"\ngenerated:\n  by: \"creator-preflight\"\n  at: \"2026-12-30T00:00:00+09:00\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("masters").join("sub").join("original.psd"), b"master").unwrap();
+        fs::write(dir.join("work").join("scratch.txt"), b"scratch").unwrap();
         dir
     }
 

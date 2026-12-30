@@ -8,17 +8,17 @@ guard rules, theorem maintenance discipline, and verification checklist.
 
 ## Files
 
-- `PolicyGuard.lean`: `Action` (13 variants), `actionName`/`parseAction`
+- `PolicyGuard.lean`: `Action` (14 variants), `actionName`/`parseAction`
   (with compile-time round-trip/soundness proofs), `Decision` (`allow` /
   `forceAsk` / `deny`), canonical `Harness` (aligned with
   `pr-harness-guard.yml`), `Facts` (including `recoverable : Bool`,
   `executorHarness`, `contributorHarnesses`, `reviewCoversHead`),
-  `missingFacts`, `allowed`, `decide`, and 67 formal safety/liveness theorems.
-- `PolicyGuardProperties.lean`: 35 compositional properties (decision lattice
+  `missingFacts`, `allowed`, `decide`, and 72 formal safety/liveness theorems.
+- `PolicyGuardProperties.lean`: 36 compositional properties (decision lattice
   laws, chain fail-closed monotonicity, privilege non-interference,
   `missingFacts` integrity).
 - `CheckAxioms.lean` / `CheckPropertiesAxioms.lean`: run `#print axioms` on all
-  102 theorems (with CI coverage enforcement) to verify zero `sorryAx` and zero
+  108 theorems (with CI coverage enforcement) to verify zero `sorryAx` and zero
   custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
   `.lake/build/bin/policy-guard-lean`.
@@ -34,7 +34,9 @@ guard rules, theorem maintenance discipline, and verification checklist.
   non-`/tmp` `destructiveDelete`, `externalPublish`, staged secrets on
   `git commit` via `betterleaks`, added local home path leaks on public
   `git push`, and `gh pr merge` / `gh pr review --approve` / `gh api` PR
-  review or merge endpoints via `prApproveOrMerge`). Mechanically proves
+  review or merge endpoints via `prApproveOrMerge`, and write/delete/move
+  operations targeting `masters/` inside a creator-preflight project marker via
+  `creatorMasterWrite`). Mechanically proves
   `--recoverable` (fail-closed) for clean
   git-tracked or rebuildable deletions, reflog-backed local history rewrites,
   and non-protected `--force-with-lease` pushes while keeping the external side
@@ -103,7 +105,23 @@ policy-guard --action prApproveOrMerge --executor-harness agy \
 # Denied prApproveOrMerge without harness/freshness evidence; bare --different-harness
 # was removed, and non-canonical aliases such as antigravity/gemini-task are rejected
 policy-guard --action prApproveOrMerge
+
+# Unconditional deny for writes/deletes under masters/ only when BOTH the
+# creator-preflight project marker and the masters/ target are asserted
+policy-guard --action creatorMasterWrite \
+  --creator-preflight-project --masters-path-target
+
+# Allowed: unrelated projects (no creator-preflight marker) or non-masters paths
+policy-guard --action creatorMasterWrite --masters-path-target
 ```
+
+`creatorMasterWrite` is exercised by `agy-policy-hook.rs` for shell mutating
+commands (`rm`, `mv`, `cp`, `touch`, `mkdir`, `tee`, redirections, in-place
+`sed`/`perl`, `dd of=`, `chmod`/`chown`/`chgrp`, and `git rm`/`git mv`) only when
+the target's ancestor contains `meta/project.okf.yaml` with `type: Project` and
+`generated.by: "creator-preflight"` and the resolved target is under that
+project's `masters/` directory. Read-only commands and unrelated projects that
+happen to use a directory named `masters/` remain allowed.
 
 ### Exit Codes & Hook Protocol
 
