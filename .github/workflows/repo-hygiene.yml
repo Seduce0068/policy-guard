@@ -1,0 +1,27 @@
+name: repo-hygiene
+
+on:
+  pull_request:
+    branches: ["**"]
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    uses: Seduce0068/workflows/.github/workflows/repo-hygiene.yml@1f414990afb6a3fdc2c790806e87bce5770d1dc2 # v1
+    with:
+      enable_secret_gates: false
+      enable_lint_gates: true
+      enable_pr_harness_guard: true
+      enable_ci_drift_guard: true
+      lint_mode: ${{ github.event_name == 'workflow_dispatch' && 'full' || 'diff' }}
+      allow_bot: true
