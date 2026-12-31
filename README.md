@@ -115,6 +115,16 @@ policy-guard --action creatorMasterWrite \
 policy-guard --action creatorMasterWrite --masters-path-target
 ```
 
+### Trust boundary (caller-attested flags)
+
+`policy-guard` evaluates facts supplied by the caller and/or collected locally.
+Flags such as `--human-approved` and `--betterleaks-passed` are caller
+assertions (`Assert ...` in CLI help): the verifier checks the asserted fact
+value, not independent proof of the human action or an external scan. For
+`--betterleaks-passed`, omitting the flag makes `policy-guard` run betterleaks
+itself; passing the flag asserts it already passed. Callers/CI hooks must only
+set these flags when the corresponding condition was actually satisfied.
+
 `creatorMasterWrite` is exercised by `agy-policy-hook.rs` for shell mutating
 commands (`rm`, `mv`, `cp`, `touch`, `mkdir`, `tee`, redirections, in-place
 `sed`/`perl`, `dd of=`, `chmod`/`chown`/`chgrp`, and `git rm`/`git mv`) only when
