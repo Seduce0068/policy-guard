@@ -28,6 +28,11 @@ guard rules, theorem maintenance discipline, and verification checklist.
   staged/unstaged diffs, and non-ignored untracked files honoring
   `.betterleaks.toml` / `.gitleaks.toml` and `.betterleaksignore` (falling back
   to `betterleaks dir` for non-git directories).
+  Note (Windows / `rust-script` 0.36.0): `rust-script 0.36.0` may ignore
+  `edition = "2024"` in the embedded `cargo` block and generate an edition 2021
+  manifest, causing `let` chains compile errors. As a workaround, build
+  `policy-guard.rs` inside a temporary Cargo package with `edition = "2024"` and
+  place the resulting binary on `PATH` (e.g. `~/.local/bin/policy-guard.exe`).
 - `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary
   compiled to `~/.local/bin/agy-policy-hook` and wired via
   `~/.gemini/config/hooks.json` (gates `forcePush`, `historyRewrite`,
