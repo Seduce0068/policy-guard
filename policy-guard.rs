@@ -9,7 +9,7 @@
 //!
 //! ```cargo
 //! [package]
-//! edition = "2024"
+//! edition = "2021"
 //! ```
 
 #![forbid(unsafe_code)]
@@ -197,10 +197,10 @@ fn home_dir_from(
     if let Some(v) = home.filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(v));
     }
-    if is_windows
-        && let Some(v) = userprofile.filter(|v| !v.is_empty())
-    {
-        return Some(PathBuf::from(v));
+    if is_windows {
+        if let Some(v) = userprofile.filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(v));
+        }
     }
     None
 }
@@ -286,21 +286,22 @@ fn resolve_lean_bin_from(
         }
     }
 
-    if let Some(exe_dir) = current_exe.and_then(Path::parent)
-        && let Some(sibling) = find_executable_in_dir_with(exe_dir, "policy-guard-lean", is_windows)
-    {
-        return Ok(sibling);
+    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
+        if let Some(sibling) = find_executable_in_dir_with(exe_dir, "policy-guard-lean", is_windows) {
+            return Ok(sibling);
+        }
     }
 
     if let Some(in_path) = find_in_path_from("policy-guard-lean", path_var, is_windows) {
         return Ok(in_path);
     }
 
-    if let Some(home) = home
-        && let Some(local_bin) =
+    if let Some(home) = home {
+        if let Some(local_bin) =
             find_executable_in_dir_with(&home.join(".local").join("bin"), "policy-guard-lean", is_windows)
-    {
-        return Ok(local_bin);
+        {
+            return Ok(local_bin);
+        }
     }
 
     Err(
@@ -604,12 +605,12 @@ fn build_forbidden_patterns() -> Vec<(String, String)> {
             }
         }
     }
-    if let Some(home) = home_dir()
-        && let Some(name) = home.file_name().and_then(|s| s.to_str())
-        && !name.is_empty()
-        && !users.iter().any(|u| u == name)
-    {
-        users.push(name.to_string());
+    if let Some(home) = home_dir() {
+        if let Some(name) = home.file_name().and_then(|s| s.to_str()) {
+            if !name.is_empty() && !users.iter().any(|u| u == name) {
+                users.push(name.to_string());
+            }
+        }
     }
 
     for u in users {
@@ -715,11 +716,11 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
 fn extract_added_diff_lines(diff_text: &str) -> String {
     let mut out = String::new();
     for line in diff_text.lines() {
-        if let Some(added) = line.strip_prefix('+')
-            && !line.starts_with("+++")
-        {
-            out.push_str(added);
-            out.push('\n');
+        if let Some(added) = line.strip_prefix('+') {
+            if !line.starts_with("+++") {
+                out.push_str(added);
+                out.push('\n');
+            }
         }
     }
     out
@@ -985,12 +986,14 @@ fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
     let needle = format!("\"{key}\":");
     let idx = json.find(&needle)? + needle.len();
     let rest = json[idx..].trim_start();
-    if let Some(after) = rest.strip_prefix("true")
-        && is_json_delimiter(after.chars().next())
+    if rest
+        .strip_prefix("true")
+        .is_some_and(|after| is_json_delimiter(after.chars().next()))
     {
         Some(true)
-    } else if let Some(after) = rest.strip_prefix("false")
-        && is_json_delimiter(after.chars().next())
+    } else if rest
+        .strip_prefix("false")
+        .is_some_and(|after| is_json_delimiter(after.chars().next()))
     {
         Some(false)
     } else {
@@ -1329,10 +1332,10 @@ fn format_audit_jsonl(
 }
 
 fn append_audit_line(path: &Path, line: &str) {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
     }
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_file() => return,
