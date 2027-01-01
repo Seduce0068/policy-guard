@@ -22,17 +22,14 @@ guard rules, theorem maintenance discipline, and verification checklist.
   custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
   `.lake/build/bin/policy-guard-lean`.
-- `policy-guard.rs`: `rust-script` wrapper (edition 2024,
+- `policy-guard.rs`: `rust-script` wrapper (edition 2021 compatible,
   `#![forbid(unsafe_code)]`, `#![deny(warnings)]`, std-only), symlinked at
   `~/.local/bin/policy-guard`. For git repos it scans git history,
   staged/unstaged diffs, and non-ignored untracked files honoring
   `.betterleaks.toml` / `.gitleaks.toml` and `.betterleaksignore` (falling back
   to `betterleaks dir` for non-git directories).
-  Note (Windows / `rust-script` 0.36.0): `rust-script 0.36.0` may ignore
-  `edition = "2024"` in the embedded `cargo` block and generate an edition 2021
-  manifest, causing `let` chains compile errors. As a workaround, build
-  `policy-guard.rs` inside a temporary Cargo package with `edition = "2024"` and
-  place the resulting binary on `PATH` (e.g. `~/.local/bin/policy-guard.exe`).
+  Note (Windows / `rust-script` 0.36.0): targets `edition = "2021"` and avoids
+  `let` chains so it runs directly with `rust-script 0.36.0` on Windows.
 - `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary
   compiled to `~/.local/bin/agy-policy-hook` and wired via
   `~/.gemini/config/hooks.json` (gates `forcePush`, `historyRewrite`,
