@@ -1,0 +1,90 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach binaries to (must already exist)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-linux-x64:
+    name: Build & Publish Linux x86_64 Release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Lean & Build policy-guard-lean
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        with:
+          build-args: "--wfail"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+
+      - name: Build Rust binaries (edition 2024, release)
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::Invalid release tag format: $tag"
+            exit 1
+          fi
+
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pg-rel.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          tail -n +2 policy-guard.rs > "${tmp_dir}/policy-guard.rs"
+          rustc --edition 2024 -O -D warnings "${tmp_dir}/policy-guard.rs" -o "${tmp_dir}/policy-guard"
+          rustc --edition 2024 -O -D warnings agy-policy-hook.rs -o "${tmp_dir}/agy-policy-hook"
+
+          pkg="policy-guard-${tag}-x86_64-unknown-linux-gnu"
+          stage="${tmp_dir}/${pkg}"
+          mkdir -p "${stage}/bin" "${stage}/githooks"
+
+          cp .lake/build/bin/policy-guard-lean "${stage}/bin/"
+          cp "${tmp_dir}/policy-guard" "${stage}/bin/"
+          cp "${tmp_dir}/agy-policy-hook" "${stage}/bin/"
+          cp .githooks/pre-commit .githooks/pre-push "${stage}/githooks/"
+          cp LICENSE README.md "${stage}/"
+          chmod +x "${stage}/bin/"* "${stage}/githooks/"*
+
+          (cd "${stage}" && sha256sum bin/* githooks/* > SHA256SUMS)
+          mkdir -p dist
+          tar -C "${tmp_dir}" -czf "dist/${pkg}.tar.gz" "${pkg}"
+          (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
+          echo "RELEASE_TAG=${tag}" >> "$GITHUB_ENV"
+          echo "RELEASE_ASSET=dist/${pkg}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "$RELEASE_ASSET" "${RELEASE_ASSET}.sha256" --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              "$RELEASE_ASSET" "${RELEASE_ASSET}.sha256" \
+              --title "policy-guard ${RELEASE_TAG}" \
+              --generate-notes
+          fi
