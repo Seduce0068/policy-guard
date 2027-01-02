@@ -6,6 +6,41 @@ Minimal, fast Lean 4 policy guardrail and `rust-script` harness wrapper
 See [AGENTS.md](AGENTS.md) for the contributor/agent specification of the Lean 4
 guard rules, theorem maintenance discipline, and verification checklist.
 
+## Adoption Levels (Starter vs. Strict)
+
+Deterministic guardrails are valuable even for beginners using AI coding agents,
+because they prevent accidental secret pushes, destructive deletes outside
+`/tmp`, force pushes/history rewrites, and unintended external publishes without
+relying on prompts alone.
+
+**Current status**: Unconditional beginner recommendation is **pending** the
+`starter` profile and prebuilt release binaries. Today, setup builds from source
+and enforces the full `strict` hook checks below.
+
+| Level | Target Audience | Scope | Status |
+| --- | --- | --- | --- |
+| **Starter** | Beginners / single-agent local setups | Secret scan (`betterleaks`), non-`/tmp` destructive delete, `forcePush`/`historyRewrite`, `externalPublish`; optional `pii-patterns.txt` and opt-in multi-harness checks | Planned (PR 2 & PR 3) |
+| **Strict** | Public repos / multi-harness teams | Full Lean 4 verifier + `policy-guard` + `agy-policy-hook` + fail-closed `.githooks` (`noreply`, generic & local PII, `betterleaks`, `prApproveOrMerge` SoD) | Available now |
+
+### Prerequisites (Current Strict Setup)
+
+| Tool / File | Required For | Quick Check / Minimal Setup |
+| --- | --- | --- |
+| Lean 4 (`.elan`) | Building `policy-guard-lean` | `~/.elan/bin/lake build --wfail` |
+| Rust (`1.85+`) & `rust-script` | `policy-guard.rs`, `agy-policy-hook.rs`, tests | `rustc --version` / `rust-script --version` |
+| `betterleaks` | Secret scanning in hooks & wrapper | `command -v betterleaks` (or via `mise`) |
+| `gh` CLI | `prApproveOrMerge` metadata resolution | `gh auth status` |
+| Local PII patterns file | `.githooks/pre-commit` & `pre-push` | `mkdir -p "$HOME/.config/git-hygiene" && touch "$HOME/.config/git-hygiene/pii-patterns.txt"` |
+| Git `noreply` email | `.githooks/pre-commit` & `pre-push` | `git config user.email "<id>+<username>@users.noreply.github.com"` |
+
+### UX Principle: `deny` vs. `force_ask`
+
+- **Recoverable environment/path checks** (e.g., unverified git work tree) and
+  **secret detections** return `deny` so the agent self-corrects (fixing
+  `cwd`/paths) or stops hard without fatiguing humans with popups.
+- **High-impact operations** (`externalPublish`, non-recoverable `forcePush`,
+  etc.) remain strictly gated until verified or explicitly approved.
+
 ## Files
 
 - `PolicyGuard.lean`: `Action` (14 variants), `actionName`/`parseAction`
