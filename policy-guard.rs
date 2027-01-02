@@ -9,7 +9,7 @@
 //!
 //! ```cargo
 //! [package]
-//! edition = "2021"
+//! edition = "2024"
 //! ```
 
 #![forbid(unsafe_code)]
@@ -1271,6 +1271,7 @@ fn run() -> Result<i32, String> {
         &missing_facts,
         total_latency_ms,
         lean_latency_ms,
+        cfg.repo.as_deref(),
     );
 
     Ok(if is_allowed { 0 } else { 1 })
@@ -1310,6 +1311,87 @@ fn resolve_audit_log_path_from(
     None
 }
 
+fn sanitize_repo_label(repo: &Path) -> Option<String> {
+    let resolved = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let name = resolved.file_name()?.to_str()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn is_valid_git_sha(raw: &str) -> bool {
+    let len = raw.len();
+    (len == 40 || len == 64) && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn run_git_stdout_with_timeout(
+    repo: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        // INVARIANT: repository-local config must not start helper processes.
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                child.stdout?.read_to_string(&mut buf).ok()?;
+                return Some(buf.trim().to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn resolve_audit_repo_context(repo: Option<&Path>) -> (Option<String>, Option<String>) {
+    let Some(repo_path) = repo else {
+        return (None, None);
+    };
+    let timeout = std::time::Duration::from_secs(2);
+    let root = run_git_stdout_with_timeout(repo_path, &["rev-parse", "--show-toplevel"], timeout)
+        .map(PathBuf::from);
+    let target = root.as_deref().unwrap_or(repo_path);
+    let repo_label = sanitize_repo_label(target);
+    let head_sha = if root.is_some() {
+        run_git_stdout_with_timeout(target, &["rev-parse", "HEAD"], timeout)
+            .filter(|s| is_valid_git_sha(s))
+    } else {
+        None
+    };
+    (repo_label, head_sha)
+}
+
+#[cfg(test)]
 fn format_audit_jsonl(
     ts_unix: u64,
     decision: &str,
@@ -1319,16 +1401,49 @@ fn format_audit_jsonl(
     latency_ms: f64,
     lean_latency_ms: f64,
 ) -> String {
+    format_audit_jsonl_with_context(
+        ts_unix,
+        decision,
+        allowed,
+        action,
+        missing_facts,
+        latency_ms,
+        lean_latency_ms,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_audit_jsonl_with_context(
+    ts_unix: u64,
+    decision: &str,
+    allowed: bool,
+    action: &str,
+    missing_facts: &[String],
+    latency_ms: f64,
+    lean_latency_ms: f64,
+    repo_label: Option<&str>,
+    head_sha: Option<&str>,
+) -> String {
     let missing_json = missing_facts
         .iter()
         .map(|s| format!("\"{}\"", escape_json(s)))
         .collect::<Vec<_>>()
         .join(",");
-    format!(
-        "{{\"ts_unix\":{ts_unix},\"source\":\"policy-guard\",\"decision\":\"{}\",\"allowed\":{allowed},\"action\":\"{}\",\"missing_facts\":[{missing_json}],\"latency_ms\":{latency_ms:.3},\"lean_latency_ms\":{lean_latency_ms:.3}}}",
+    let mut out = format!(
+        "{{\"ts_unix\":{ts_unix},\"source\":\"policy-guard\",\"decision\":\"{}\",\"allowed\":{allowed},\"action\":\"{}\",\"missing_facts\":[{missing_json}],\"latency_ms\":{latency_ms:.3},\"lean_latency_ms\":{lean_latency_ms:.3}",
         escape_json(decision),
         escape_json(action),
-    )
+    );
+    if let Some(repo) = repo_label.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(",\"repo\":\"{}\"", escape_json(repo)));
+    }
+    if let Some(sha) = head_sha.map(str::trim).filter(|s| is_valid_git_sha(s)) {
+        out.push_str(&format!(",\"head_sha\":\"{}\"", escape_json(sha)));
+    }
+    out.push('}');
+    out
 }
 
 fn append_audit_line(path: &Path, line: &str) {
@@ -1369,6 +1484,7 @@ fn record_audit_event(
     missing_facts: &[String],
     latency_ms: f64,
     lean_latency_ms: f64,
+    repo: Option<&Path>,
 ) {
     let explicit = env::var("POLICY_GUARD_AUDIT_LOG").ok();
     let xdg = env::var("XDG_STATE_HOME").ok();
@@ -1378,11 +1494,12 @@ fn record_audit_event(
     else {
         return;
     };
+    let (repo_label, head_sha) = resolve_audit_repo_context(repo);
     let ts_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let line = format_audit_jsonl(
+    let line = format_audit_jsonl_with_context(
         ts_unix,
         decision,
         allowed,
@@ -1390,6 +1507,8 @@ fn record_audit_event(
         missing_facts,
         latency_ms,
         lean_latency_ms,
+        repo_label.as_deref(),
+        head_sha.as_deref(),
     );
     append_audit_line(&path, &line);
 }
@@ -1874,6 +1993,43 @@ mod tests {
     }
 
     #[test]
+    fn audit_log_jsonl_supports_optional_repo_and_head_sha() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let with_ctx = format_audit_jsonl_with_context(
+            1700000000,
+            "allow",
+            true,
+            "prApproveOrMerge",
+            &[],
+            1.234,
+            0.5,
+            Some("policy-guard"),
+            Some(sha),
+        );
+        assert!(with_ctx.contains("\"repo\":\"policy-guard\""));
+        assert!(with_ctx.contains(&format!("\"head_sha\":\"{sha}\"")));
+
+        let invalid_sha = format_audit_jsonl_with_context(
+            1700000000,
+            "allow",
+            true,
+            "deploy",
+            &[],
+            1.0,
+            0.5,
+            Some("policy-guard"),
+            Some("not-a-sha"),
+        );
+        assert!(invalid_sha.contains("\"repo\":\"policy-guard\""));
+        assert!(!invalid_sha.contains("\"head_sha\""));
+
+        assert_eq!(
+            sanitize_repo_label(Path::new("/tmp/some/nested/my-repo")),
+            Some("my-repo".to_string())
+        );
+    }
+
+    #[test]
     fn audit_log_jsonl_is_redacted_and_appends() {
         let missing = vec!["humanApproved".to_string()];
         let line = format_audit_jsonl(1700000000, "force_ask", false, "deploy", &missing, 12.345, 4.5);
@@ -1881,6 +2037,8 @@ mod tests {
         assert!(line.contains("\"decision\":\"force_ask\""));
         assert!(line.contains("\"action\":\"deploy\""));
         assert!(line.contains("\"missing_facts\":[\"humanApproved\"]"));
+        assert!(!line.contains("\"repo\""));
+        assert!(!line.contains("\"head_sha\""));
         assert!(!line.contains("notes"));
         assert!(!line.contains("secret"));
 

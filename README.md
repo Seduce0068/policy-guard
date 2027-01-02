@@ -22,14 +22,12 @@ guard rules, theorem maintenance discipline, and verification checklist.
   custom axioms.
 - `Main.lean` + `lakefile.toml`: compiles native binary
   `.lake/build/bin/policy-guard-lean`.
-- `policy-guard.rs`: `rust-script` wrapper (edition 2021 compatible,
+- `policy-guard.rs`: `rust-script` wrapper (edition 2024, MSRV Rust 1.85+,
   `#![forbid(unsafe_code)]`, `#![deny(warnings)]`, std-only), symlinked at
   `~/.local/bin/policy-guard`. For git repos it scans git history,
   staged/unstaged diffs, and non-ignored untracked files honoring
   `.betterleaks.toml` / `.gitleaks.toml` and `.betterleaksignore` (falling back
   to `betterleaks dir` for non-git directories).
-  Note (Windows / `rust-script` 0.36.0): targets `edition = "2021"` and avoids
-  `let` chains so it runs directly with `rust-script 0.36.0` on Windows.
 - `agy-policy-hook.rs`: Antigravity `PreToolUse` (`run_command`) hook binary
   compiled to `~/.local/bin/agy-policy-hook` and wired via
   `~/.gemini/config/hooks.json` (gates `forcePush`, `historyRewrite`,
@@ -161,8 +159,8 @@ Both `policy-guard` and `agy-policy-hook` emit best-effort, redacted, append-onl
 
 - **Default path**: `$XDG_STATE_HOME/policy-guard/audit.jsonl`, falling back to `$HOME/.local/state/policy-guard/audit.jsonl` (file mode `0600` on Unix).
 - **Override / opt-out**: Set `POLICY_GUARD_AUDIT_LOG=/path/to/audit.jsonl` to override, or `POLICY_GUARD_AUDIT_LOG=off` (`0`, `none`, `false`) to disable.
-- **Redaction guarantee**: Raw command lines, working directories, repository names, notes, secrets, and free-text reasons are never written.
-  - `policy-guard` fields: `ts_unix`, `source`, `decision`, `allowed`, `action`, `missing_facts`, `latency_ms`, `lean_latency_ms`.
+- **Redaction guarantee**: Raw command lines, full working directory paths, notes, secrets, and free-text reasons are never written. When `--repo` is supplied and auditing is enabled, only the canonicalized repository root basename (`repo`) and its local `HEAD` SHA at decision time (`head_sha`, 40/64-char hex only) are recorded; when `POLICY_GUARD_AUDIT_LOG=off`, no repository inspection is performed.
+  - `policy-guard` fields: `ts_unix`, `source`, `decision`, `allowed`, `action`, `missing_facts`, `latency_ms`, `lean_latency_ms`, and optional `repo`, `head_sha` (omitted when `--repo` is not passed or resolution times out).
   - `agy-policy-hook` fields: `ts_unix`, `source`, `decision`, `reason_kind` (bounded category tag such as `force_push`, `secret_scan`, `public_push_sanitization`, `malformed_json`, `allow`).
 - **Fail-safe**: Audit write errors are silently ignored and never alter policy decisions or exit codes.
 
