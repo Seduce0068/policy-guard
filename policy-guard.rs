@@ -43,6 +43,7 @@ struct CliConfig {
     executor_harness: Option<String>,
     pr_author_harness: Option<String>,
     contributor_harnesses: Vec<String>,
+    extra_allowed_harnesses: Vec<String>,
     review_covers_head: bool,
     creator_preflight_project: bool,
     masters_path_target: bool,
@@ -94,6 +95,7 @@ Options:
   --executor-harness <name>  Executing harness: dsh|agy|opencode|gemini|human|claude|bot
   --pr-author-harness <name> PR author harness (added to contributor set)
   --contributor-harness <name> Repeatable canonical contributor harness
+  --extra-allowed-harnesses <csv> Optional extra harness tokens (e.g. copilot)
   --review-covers-head     Assert review coverage matches current HEAD
   --creator-preflight-project  Assert target project has creator-preflight marker
   --masters-path-target    Assert protected masters/ path is targeted
@@ -106,6 +108,10 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut cfg = CliConfig::default();
+    let mut raw_executor: Option<String> = None;
+    let mut raw_pr_author: Option<String> = None;
+    let mut raw_contributors: Vec<String> = Vec::new();
+    let mut extra_flag_seen = false;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -157,34 +163,71 @@ where
             }
             "--recoverable" => cfg.recoverable = true,
             "--executor-harness" => {
-                if cfg.executor_harness.is_some() {
+                if raw_executor.is_some() {
                     return Err("duplicate --executor-harness flag".to_string());
                 }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --executor-harness".to_string())?;
-                cfg.executor_harness = Some(parse_canonical_harness(&val)?);
+                raw_executor = Some(val);
             }
             "--pr-author-harness" => {
-                if cfg.pr_author_harness.is_some() {
+                if raw_pr_author.is_some() {
                     return Err("duplicate --pr-author-harness flag".to_string());
                 }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --pr-author-harness".to_string())?;
-                cfg.pr_author_harness = Some(parse_canonical_harness(&val)?);
+                raw_pr_author = Some(val);
             }
             "--contributor-harness" => {
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --contributor-harness".to_string())?;
-                cfg.contributor_harnesses.push(parse_canonical_harness(&val)?);
+                raw_contributors.push(val);
+            }
+            "--extra-allowed-harnesses" => {
+                if extra_flag_seen {
+                    return Err("duplicate --extra-allowed-harnesses flag".to_string());
+                }
+                extra_flag_seen = true;
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --extra-allowed-harnesses".to_string())?;
+                if val.starts_with('-') {
+                    return Err(format!(
+                        "invalid --extra-allowed-harnesses value '{val}'; value must not start with '-'"
+                    ));
+                }
+                for token in parse_extra_allowed_harnesses(&val)? {
+                    if !cfg.extra_allowed_harnesses.contains(&token) {
+                        cfg.extra_allowed_harnesses.push(token);
+                    }
+                }
             }
             "--review-covers-head" => cfg.review_covers_head = true,
             "--creator-preflight-project" => cfg.creator_preflight_project = true,
             "--masters-path-target" => cfg.masters_path_target = true,
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if let Some(val) = raw_executor {
+        cfg.executor_harness = Some(parse_harness_with_extras(
+            &val,
+            &cfg.extra_allowed_harnesses,
+        )?);
+    }
+    if let Some(val) = raw_pr_author {
+        cfg.pr_author_harness = Some(parse_harness_with_extras(
+            &val,
+            &cfg.extra_allowed_harnesses,
+        )?);
+    }
+    for val in raw_contributors {
+        cfg.contributor_harnesses.push(parse_harness_with_extras(
+            &val,
+            &cfg.extra_allowed_harnesses,
+        )?);
     }
     Ok(cfg)
 }
@@ -221,7 +264,9 @@ fn is_executable_file(path: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).map(|meta| meta.is_file()).unwrap_or(false)
+    fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
 }
 
 fn find_executable_in_dir_with(dir: &Path, bin_name: &str, is_windows: bool) -> Option<PathBuf> {
@@ -242,7 +287,11 @@ fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     find_executable_in_dir_with(dir, bin_name, cfg!(windows))
 }
 
-fn find_in_path_from(bin_name: &str, path_var: Option<&OsStr>, is_windows: bool) -> Option<PathBuf> {
+fn find_in_path_from(
+    bin_name: &str,
+    path_var: Option<&OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
     let path_var = path_var?;
     for dir in env::split_paths(path_var) {
         // SAFETY: reject relative/empty PATH entries to prevent cwd hijacking.
@@ -287,7 +336,8 @@ fn resolve_lean_bin_from(
     }
 
     if let Some(exe_dir) = current_exe.and_then(Path::parent) {
-        if let Some(sibling) = find_executable_in_dir_with(exe_dir, "policy-guard-lean", is_windows) {
+        if let Some(sibling) = find_executable_in_dir_with(exe_dir, "policy-guard-lean", is_windows)
+        {
             return Ok(sibling);
         }
     }
@@ -297,9 +347,11 @@ fn resolve_lean_bin_from(
     }
 
     if let Some(home) = home {
-        if let Some(local_bin) =
-            find_executable_in_dir_with(&home.join(".local").join("bin"), "policy-guard-lean", is_windows)
-        {
+        if let Some(local_bin) = find_executable_in_dir_with(
+            &home.join(".local").join("bin"),
+            "policy-guard-lean",
+            is_windows,
+        ) {
             return Ok(local_bin);
         }
     }
@@ -330,7 +382,12 @@ fn resolve_betterleaks_in_home(home: &Path) -> Option<PathBuf> {
     {
         return Some(local_bin);
     }
-    let go_root = home.join(".local").join("share").join("mise").join("installs").join("go");
+    let go_root = home
+        .join(".local")
+        .join("share")
+        .join("mise")
+        .join("installs")
+        .join("go");
     if let Ok(entries) = fs::read_dir(&go_root) {
         let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         versions.sort();
@@ -396,9 +453,13 @@ fn run_bl_cmd(
     notes: &mut Vec<String>,
 ) -> bool {
     let mut cmd = Command::new(bin);
-    cmd.current_dir(repo)
-        .args(mode_args)
-        .args(["--no-banner", "--log-level", "error", "--exit-code", "1"]);
+    cmd.current_dir(repo).args(mode_args).args([
+        "--no-banner",
+        "--log-level",
+        "error",
+        "--exit-code",
+        "1",
+    ]);
     if let Some(cfg_path) = cfg {
         cmd.arg("--config").arg(cfg_path);
     }
@@ -410,9 +471,13 @@ fn run_bl_cmd(
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let code = out.status.code().unwrap_or(2);
             if stderr.is_empty() && code == 1 {
-                notes.push(format!("betterleaks ({label}) detected potential secret(s)"));
+                notes.push(format!(
+                    "betterleaks ({label}) detected potential secret(s)"
+                ));
             } else if stderr.is_empty() {
-                notes.push(format!("betterleaks ({label}) failed with exit code {code}"));
+                notes.push(format!(
+                    "betterleaks ({label}) failed with exit code {code}"
+                ));
             } else {
                 notes.push(format!("betterleaks ({label}) failed: {stderr}"));
             }
@@ -437,10 +502,7 @@ fn git_diff_has_changes(
             Some(1) => Ok(true),
             other => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                notes.push(format!(
-                    "git {label} failed (code {:?}): {stderr}",
-                    other
-                ));
+                notes.push(format!("git {label} failed (code {:?}): {stderr}", other));
                 Err(())
             }
         },
@@ -512,8 +574,8 @@ fn run_betterleaks(repo: &Path, notes: &mut Vec<String>) -> bool {
         );
     }
 
-    let has_head = run_git(repo, &["rev-parse", "--verify", "HEAD"])
-        .is_ok_and(|o| o.status.success());
+    let has_head =
+        run_git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok_and(|o| o.status.success());
     if has_head
         && !run_bl_cmd(
             &bin,
@@ -530,7 +592,13 @@ fn run_betterleaks(repo: &Path, notes: &mut Vec<String>) -> bool {
 
     let Ok(staged_changed) = git_diff_has_changes(
         repo,
-        &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--quiet"],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--cached",
+            "--quiet",
+        ],
         "diff --cached",
         notes,
     ) else {
@@ -663,9 +731,8 @@ fn is_test_path(rel_path: &str) -> bool {
 
 /// Canonical harness tokens aligned with the shared `pr-harness-guard.yml` allowlist.
 /// Aliases and unknown names are rejected fail-closed rather than normalized.
-const CANONICAL_HARNESSES: [&str; 7] = [
-    "dsh", "agy", "opencode", "gemini", "human", "claude", "bot",
-];
+const CANONICAL_HARNESSES: [&str; 7] =
+    ["dsh", "agy", "opencode", "gemini", "human", "claude", "bot"];
 
 fn canonical_harness_name(name: &str) -> Option<&'static str> {
     let normalized = name.trim().to_ascii_lowercase();
@@ -675,15 +742,102 @@ fn canonical_harness_name(name: &str) -> Option<&'static str> {
         .find(|candidate| normalized == *candidate)
 }
 
+const FORBIDDEN_HARNESS_ALIAS_KEYS: &[&str] = &[
+    "codex",
+    "antigravity",
+    "antigravitycli",
+    "claudecode",
+    "deepseek",
+    "deepseekharness",
+    "geminitask",
+    "opencode",
+    "dsh",
+    "agy",
+    "gemini",
+    "human",
+    "claude",
+    "bot",
+];
+
+fn normalize_harness_key(token: &str) -> String {
+    token
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|&c| c != '-' && c != '_')
+        .collect()
+}
+
+fn is_forbidden_harness_alias(token: &str) -> bool {
+    if canonical_harness_name(token).is_some() {
+        return false;
+    }
+    let key = normalize_harness_key(token);
+    FORBIDDEN_HARNESS_ALIAS_KEYS.contains(&key.as_str())
+}
+
+fn is_valid_harness_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+fn parse_extra_allowed_harnesses(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if !is_valid_harness_token(token) {
+            return Err(format!(
+                "invalid --extra-allowed-harnesses token '{token}'; expected ASCII alphanumeric, '_', or '-'"
+            ));
+        }
+        if is_forbidden_harness_alias(token) {
+            return Err(format!(
+                "forbidden alias in --extra-allowed-harnesses: '{token}' (use canonical harness token)"
+            ));
+        }
+        let normalized = token.to_ascii_lowercase();
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_harness_with_extras(name: &str, extras: &[String]) -> Result<String, String> {
+    if let Some(canonical) = canonical_harness_name(name) {
+        return Ok(canonical.to_string());
+    }
+    let normalized = name.trim().to_ascii_lowercase();
+    if !is_forbidden_harness_alias(&normalized)
+        && extras.iter().any(|candidate| candidate == &normalized)
+    {
+        return Ok(normalized);
+    }
+    let mut allowed: Vec<&str> = CANONICAL_HARNESSES.to_vec();
+    for extra in extras {
+        if !allowed.contains(&extra.as_str()) {
+            allowed.push(extra.as_str());
+        }
+    }
+    Err(format!(
+        "unknown or non-canonical harness '{name}'; expected one of: {}",
+        allowed.join("|")
+    ))
+}
+
+#[cfg(test)]
 fn parse_canonical_harness(name: &str) -> Result<String, String> {
-    canonical_harness_name(name)
-        .map(str::to_string)
-        .ok_or_else(|| {
-            format!(
-                "unknown or non-canonical harness '{name}'; expected one of: {}",
-                CANONICAL_HARNESSES.join("|")
-            )
-        })
+    parse_harness_with_extras(name, &[])
 }
 
 fn effective_contributors(cfg: &CliConfig) -> Vec<String> {
@@ -848,9 +1002,21 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
 
     let mut scan_corpus = String::new();
     let diff_args: &[&str] = if has_head {
-        &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"]
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "HEAD",
+        ]
     } else {
-        &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"]
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--cached",
+        ]
     };
     match run_git(repo, diff_args) {
         Ok(out) if out.status.success() => {
@@ -872,7 +1038,10 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
     }
 
     if !has_head {
-        match run_git(repo, &["diff", "--no-ext-diff", "--no-textconv", "--no-color"]) {
+        match run_git(
+            repo,
+            &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
+        ) {
             Ok(out) if out.status.success() => {
                 let added = extract_added_diff_lines(&String::from_utf8_lossy(&out.stdout));
                 if !added.is_empty() {
@@ -925,7 +1094,9 @@ fn scan_git_repo(repo: &Path, notes: &mut Vec<String>) -> (bool, bool) {
     }
     for (pat, kind) in &patterns {
         if scan_corpus.contains(pat.as_str()) {
-            notes.push(format!("sanitization hit ({kind}) in git diff/untracked files"));
+            notes.push(format!(
+                "sanitization hit ({kind}) in git diff/untracked files"
+            ));
             clean = false;
         }
     }
@@ -1137,7 +1308,10 @@ fn run() -> Result<i32, String> {
 
     if let Some(repo) = cfg.repo.as_ref() {
         if !repo.is_dir() {
-            return Err(format!("--repo path is not a directory: {}", repo.display()));
+            return Err(format!(
+                "--repo path is not a directory: {}",
+                repo.display()
+            ));
         }
         if !cfg.betterleaks_passed_flag {
             facts.betterleaks_passed = run_betterleaks(repo, &mut facts.notes);
@@ -1176,6 +1350,10 @@ fn run() -> Result<i32, String> {
     }
     if facts.human_approved {
         cmd.arg("--human-approved");
+    }
+    if !cfg.extra_allowed_harnesses.is_empty() {
+        cmd.arg("--extra-allowed-harnesses")
+            .arg(cfg.extra_allowed_harnesses.join(","));
     }
     if let Some(executor) = facts.executor_harness.as_deref() {
         cmd.arg("--executor-harness").arg(executor);
@@ -1276,7 +1454,6 @@ fn run() -> Result<i32, String> {
 
     Ok(if is_allowed { 0 } else { 1 })
 }
-
 
 fn resolve_audit_log_path_from(
     explicit: Option<&str>,
@@ -1558,8 +1735,10 @@ mod tests {
 
     #[test]
     fn parses_cli_args_and_errors() {
-        let cfg = parse_args(["--action", "commitPush", "--public", "--author-anonymous"].map(String::from))
-            .unwrap();
+        let cfg = parse_args(
+            ["--action", "commitPush", "--public", "--author-anonymous"].map(String::from),
+        )
+        .unwrap();
         assert_eq!(cfg.action.as_deref(), Some("commitPush"));
         assert!(cfg.repo_is_public);
         assert!(cfg.author_anonymous);
@@ -1647,10 +1826,9 @@ mod tests {
         assert!(parse_args(["--executor-harness"].map(String::from)).is_err());
         assert!(parse_args(["--pr-author-harness"].map(String::from)).is_err());
         assert!(parse_args(["--contributor-harness"].map(String::from)).is_err());
-        let removed = parse_args(
-            ["--action", "prApproveOrMerge", "--different-harness"].map(String::from),
-        )
-        .unwrap_err();
+        let removed =
+            parse_args(["--action", "prApproveOrMerge", "--different-harness"].map(String::from))
+                .unwrap_err();
         assert!(removed.contains("removed"));
     }
 
@@ -1678,16 +1856,101 @@ mod tests {
 
         let cfg = CliConfig {
             pr_author_harness: Some("gemini".to_string()),
-            contributor_harnesses: vec![
-                "dsh".to_string(),
-                "gemini".to_string(),
-                "bot".to_string(),
-            ],
+            contributor_harnesses: vec!["dsh".to_string(), "gemini".to_string(), "bot".to_string()],
             ..CliConfig::default()
         };
         assert_eq!(
             effective_contributors(&cfg),
             vec!["gemini".to_string(), "dsh".to_string(), "bot".to_string()]
+        );
+    }
+
+    #[test]
+    fn extra_allowed_harnesses_work_regardless_of_flag_order_and_fail_closed() {
+        assert!(
+            parse_args(
+                [
+                    "--action",
+                    "prApproveOrMerge",
+                    "--pr-author-harness",
+                    "copilot"
+                ]
+                .map(String::from)
+            )
+            .is_err()
+        );
+
+        let cfg = parse_args(
+            [
+                "--action",
+                "prApproveOrMerge",
+                "--pr-author-harness",
+                "copilot",
+                "--executor-harness",
+                "dsh",
+                "--extra-allowed-harnesses",
+                "copilot, Custom_Agent",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cfg.pr_author_harness.as_deref(), Some("copilot"));
+        assert_eq!(cfg.executor_harness.as_deref(), Some("dsh"));
+        assert_eq!(
+            cfg.extra_allowed_harnesses,
+            vec!["copilot".to_string(), "custom_agent".to_string()]
+        );
+
+        assert!(parse_extra_allowed_harnesses("bad token").is_err());
+        assert!(parse_extra_allowed_harnesses("copilot,").is_err());
+        assert!(parse_extra_allowed_harnesses("copilot;rm").is_err());
+        assert!(parse_extra_allowed_harnesses("-copilot").is_err());
+        assert!(parse_extra_allowed_harnesses("_copilot").is_err());
+        for alias in [
+            "antigravity",
+            "claude-code",
+            "gemini-task",
+            "codex",
+            "deepseek",
+            "deepseek-harness",
+            "antigravity-cli",
+            "open-code",
+            "open_code",
+            "claude_code",
+            "gemini_task",
+            "deepseek_harness",
+            "d-s-h",
+        ] {
+            assert!(
+                parse_extra_allowed_harnesses(alias).is_err(),
+                "forbidden alias must be rejected: {alias}"
+            );
+        }
+        assert!(
+            parse_args(
+                [
+                    "--action",
+                    "readOnly",
+                    "--extra-allowed-harnesses",
+                    "--public"
+                ]
+                .map(String::from)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_args(
+                [
+                    "--action",
+                    "readOnly",
+                    "--extra-allowed-harnesses",
+                    "copilot",
+                    "--extra-allowed-harnesses",
+                    "custom",
+                ]
+                .map(String::from)
+            )
+            .is_err()
         );
     }
 
@@ -1740,10 +2003,8 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_action_flag() {
-        let err = parse_args(
-            ["--action", "readOnly", "--action", "forcePush"].map(String::from),
-        )
-        .unwrap_err();
+        let err = parse_args(["--action", "readOnly", "--action", "forcePush"].map(String::from))
+            .unwrap_err();
         assert!(err.contains("duplicate --action"));
     }
 
@@ -1765,21 +2026,21 @@ mod tests {
             ("--executor-harness", "dsh", "gemini"),
             ("--pr-author-harness", "gemini", "agy"),
         ] {
-            let err = parse_args(
-                ["--action", "readOnly", flag, v1, flag, v2].map(String::from),
-            )
-            .unwrap_err();
+            let err = parse_args(["--action", "readOnly", flag, v1, flag, v2].map(String::from))
+                .unwrap_err();
             assert!(err.contains("duplicate"), "flag={flag}, err={err}");
         }
     }
 
     #[test]
     fn blank_or_alias_harness_flags_fail_closed() {
-        for flag in ["--executor-harness", "--pr-author-harness", "--contributor-harness"] {
+        for flag in [
+            "--executor-harness",
+            "--pr-author-harness",
+            "--contributor-harness",
+        ] {
             for bad in ["", "   ", "antigravity", "deepseek-harness", "gemini-task"] {
-                let err = parse_args(
-                    ["--action", "prApproveOrMerge", flag, bad].map(String::from),
-                );
+                let err = parse_args(["--action", "prApproveOrMerge", flag, bad].map(String::from));
                 assert!(err.is_err(), "flag={flag} bad={bad}");
             }
         }
@@ -1858,8 +2119,14 @@ mod tests {
     #[test]
     fn json_parsers_and_verdict_consistency_fail_closed() {
         assert_eq!(extract_json_bool(r#"{"allowed":trueish}"#, "allowed"), None);
-        assert_eq!(extract_json_bool(r#"{"allowed":falsehood}"#, "allowed"), None);
-        assert_eq!(extract_json_bool(r#"{"allowed": true }"#, "allowed"), Some(true));
+        assert_eq!(
+            extract_json_bool(r#"{"allowed":falsehood}"#, "allowed"),
+            None
+        );
+        assert_eq!(
+            extract_json_bool(r#"{"allowed": true }"#, "allowed"),
+            Some(true)
+        );
 
         assert_eq!(
             extract_json_string_array(r#"{"missing_facts": ["a,b", "c\"d"]}"#, "missing_facts"),
@@ -1947,11 +2214,7 @@ mod tests {
 
         let marker = repo.join("marker");
         let helper = repo.join("helper.sh");
-        fs::write(
-            &helper,
-            format!("#!/bin/sh\ntouch {}\n", marker.display()),
-        )
-        .unwrap();
+        fs::write(&helper, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
         run_git(
             &repo,
@@ -1978,7 +2241,11 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_audit_log_path_from(Some("/tmp/custom.jsonl"), Some("/xdg"), Some("/example-home")),
+            resolve_audit_log_path_from(
+                Some("/tmp/custom.jsonl"),
+                Some("/xdg"),
+                Some("/example-home")
+            ),
             Some(PathBuf::from("/tmp/custom.jsonl"))
         );
         assert_eq!(
@@ -1987,7 +2254,9 @@ mod tests {
         );
         assert_eq!(
             resolve_audit_log_path_from(None, None, Some("/example-home")),
-            Some(PathBuf::from("/example-home/.local/state/policy-guard/audit.jsonl"))
+            Some(PathBuf::from(
+                "/example-home/.local/state/policy-guard/audit.jsonl"
+            ))
         );
         assert_eq!(resolve_audit_log_path_from(None, None, None), None);
     }
@@ -2032,7 +2301,15 @@ mod tests {
     #[test]
     fn audit_log_jsonl_is_redacted_and_appends() {
         let missing = vec!["humanApproved".to_string()];
-        let line = format_audit_jsonl(1700000000, "force_ask", false, "deploy", &missing, 12.345, 4.5);
+        let line = format_audit_jsonl(
+            1700000000,
+            "force_ask",
+            false,
+            "deploy",
+            &missing,
+            12.345,
+            4.5,
+        );
         assert!(line.contains("\"source\":\"policy-guard\""));
         assert!(line.contains("\"decision\":\"force_ask\""));
         assert!(line.contains("\"action\":\"deploy\""));
@@ -2096,15 +2373,8 @@ mod tests {
         }
 
         // Windows resolution finds sibling `.exe` binary without hardcoded workspace paths.
-        let resolved_win = resolve_lean_bin_from(
-            None,
-            None,
-            Some(&fake_self),
-            None,
-            None,
-            true,
-        )
-        .expect("resolve sibling .exe");
+        let resolved_win = resolve_lean_bin_from(None, None, Some(&fake_self), None, None, true)
+            .expect("resolve sibling .exe");
         assert_eq!(resolved_win, lean_exe);
 
         // Non-Windows resolution ignores `.exe` when searching bare name, then succeeds when bare exists.
@@ -2118,15 +2388,8 @@ mod tests {
             perms.set_mode(0o755);
             fs::set_permissions(&lean_unix, perms).unwrap();
         }
-        let resolved_unix = resolve_lean_bin_from(
-            None,
-            None,
-            Some(&fake_self),
-            None,
-            None,
-            false,
-        )
-        .expect("resolve sibling unix bin");
+        let resolved_unix = resolve_lean_bin_from(None, None, Some(&fake_self), None, None, false)
+            .expect("resolve sibling unix bin");
         assert_eq!(resolved_unix, lean_unix);
 
         let _ = fs::remove_dir_all(&dir);

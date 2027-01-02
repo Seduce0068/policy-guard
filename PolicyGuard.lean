@@ -60,7 +60,8 @@ inductive Decision where
   | deny
   deriving Repr, DecidableEq, Inhabited
 
-/-- Canonical harness identities aligned with `Seduce0068/workflows` `pr-harness-guard.yml`. -/
+/-- Canonical harness identities aligned with `Seduce0068/workflows` `pr-harness-guard.yml`,
+    plus optional caller-declared non-alias `extra` tokens via `--extra-allowed-harnesses`. -/
 inductive Harness where
   | dsh
   | agy
@@ -69,6 +70,7 @@ inductive Harness where
   | human
   | claude
   | bot
+  | extra (name : String)
   deriving Repr, DecidableEq, Inhabited
 
 /-- Canonical CLI token for each harness. -/
@@ -80,6 +82,7 @@ def harnessName : Harness → String
   | .human => "human"
   | .claude => "claude"
   | .bot => "bot"
+  | .extra name => name
 
 /-- Parses canonical harness tokens (trimmed, case-insensitive, fail-closed on aliases/unknowns). -/
 def parseHarness (s : String) : Option Harness :=
@@ -92,6 +95,43 @@ def parseHarness (s : String) : Option Harness :=
   | "claude" => some .claude
   | "bot" => some .bot
   | _ => none
+
+/-- Forbidden non-canonical harness aliases that must never be permitted via `--extra-allowed-harnesses`. -/
+def forbiddenHarnessAliasKeys : List String :=
+  [ "codex", "antigravity", "antigravitycli", "claudecode", "deepseek"
+  , "deepseekharness", "geminitask", "opencode", "dsh", "agy"
+  , "gemini", "human", "claude", "bot" ]
+
+/-- Normalizes a harness token by trimming, lowercasing, and stripping `-`/`_` separators. -/
+def normalizeHarnessKey (s : String) : String :=
+  String.ofList (s.trimAscii.toString.toLower.toList.filter (fun c => c != '-' && c != '_'))
+
+/-- Returns true if `s` is not an exact canonical token and collides with any canonical name
+    or known forbidden alias after stripping `-`/`_` separators. -/
+def isForbiddenHarnessAlias (s : String) : Bool :=
+  match parseHarness s with
+  | some _ => false
+  | none => forbiddenHarnessAliasKeys.contains (normalizeHarnessKey s)
+
+/-- Returns true if a caller-declared extra harness token starts with ASCII alphanumeric
+    and contains only ASCII alphanumeric characters, `_`, or `-`. -/
+def isValidExtraHarnessToken (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | first :: rest =>
+    let isAlnum (c : Char) : Bool := c.isAlphanum && c.toNat < 128
+    let isTokenChar (c : Char) : Bool := isAlnum c || c == '_' || c == '-'
+    isAlnum first && rest.all isTokenChar
+
+/-- Parses canonical harness tokens plus caller-declared extra tokens (fail-closed otherwise). -/
+def parseHarnessWithExtras (extras : List String) (s : String) : Option Harness :=
+  match parseHarness s with
+  | some h => some h
+  | none =>
+    let norm := s.trimAscii.toString.toLower
+    if isForbiddenHarnessAlias norm then none
+    else if extras.contains norm then some (.extra norm)
+    else none
 
 /-- Deterministic Boolean facts collected from the repository and caller flags. -/
 structure Facts where

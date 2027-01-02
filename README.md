@@ -149,6 +149,11 @@ policy-guard --action prApproveOrMerge --executor-harness gemini \
 policy-guard --action prApproveOrMerge --executor-harness agy \
   --contributor-harness agy --tests-passed --review-covers-head
 
+# Optional extra harness token (e.g. copilot) forwarded to policy-guard-lean
+policy-guard --action prApproveOrMerge --executor-harness dsh \
+  --pr-author-harness copilot --extra-allowed-harnesses copilot \
+  --tests-passed --review-covers-head
+
 # Denied prApproveOrMerge without harness/freshness evidence; bare --different-harness
 # was removed, and non-canonical aliases such as antigravity/gemini-task are rejected
 policy-guard --action prApproveOrMerge

@@ -43,6 +43,7 @@ verified Lean 4 decision kernel with Rust runtime enforcement wrappers.
 - `--human-approved`
 - `--executor-harness <canonical-name>`
 - `--contributor-harness <canonical-name>` (repeatable)
+- `--extra-allowed-harnesses <csv>` (optional non-alias extension tokens, e.g. `copilot`)
 - `--review-covers-head`
 - `--recoverable`
 - `--creator-preflight-project`
@@ -50,7 +51,10 @@ verified Lean 4 decision kernel with Rust runtime enforcement wrappers.
 
 Duplicate `--action` flags and unknown flags are rejected with a non-zero exit code.
 Harness names use the canonical `dsh|agy|opencode|gemini|human|claude|bot` allowlist
-from `pr-harness-guard.yml`; aliases and unknown names are rejected fail-closed.
+from `pr-harness-guard.yml` (optionally extended via `--extra-allowed-harnesses`).
+Forbidden aliases (including separator variants like `open-code`, `claude_code`, `gemini_task`,
+`antigravity-cli`, `deepseek_harness`, and any non-exact collision with a canonical name) and
+undeclared unknown names are always rejected fail-closed in both the Rust wrapper and Lean core.
 `prApproveOrMerge` hard-denies a non-human executor that appears in the contributor
 set, and requires post-fix `testsPassed` and `reviewCoversHead` evidence. Human
 execution is the explicit break-glass exception for contributor exclusion.
