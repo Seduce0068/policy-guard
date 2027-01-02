@@ -33,7 +33,7 @@ Operational guide for contributors and AI agents working on `policy-guard`.
 
 | Concept | Canonical Symbol / Term | Forbidden Aliases / Synonyms | Source of Truth |
 | --- | --- | --- | --- |
-| Harness identifier | `dsh\|agy\|opencode\|gemini\|human\|claude\|bot` | `codex`, `antigravity`, `claude-code`, `deepseek` | `PolicyGuard.lean` / `Main.lean` |
+| Harness identifier | `dsh\|agy\|opencode\|gemini\|human\|claude\|bot` (+ optional non-alias `--extra-allowed-harnesses`) | `codex`, `antigravity`, `claude-code`, `deepseek`, `deepseek-harness`, `gemini-task` | `PolicyGuard.lean` / `Main.lean` |
 | Policy verdict (Lean / JSON) | `allow`, `forceAsk` / `force_ask`, `deny` | `permit`, `ask`, `block`, `reject` | `PolicyGuard.lean` / `Main.lean` |
 | Unsatisfied preconditions | `missingFacts` (JSON: `missing_facts`) | `violations`, `failed_checks`, `reasons` | `PolicyGuard.lean` / `Main.lean` |
 | Local reversible override | `recoverable` (`--recoverable`) | `reversible`, `safe_retry`, `soft_delete` | `PolicyGuard.lean` / `Main.lean` |

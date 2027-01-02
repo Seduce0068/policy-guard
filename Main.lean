@@ -64,11 +64,13 @@ private def parseExtraHarnesses (raw : String) : Except String (List String) :=
     let parts := trimmed.splitOn ","
     parts.foldlM (fun acc part =>
       let tok := part.trimAscii.toString
-      if isValidExtraHarnessToken tok then
+      if !isValidExtraHarnessToken tok then
+        .error s!"invalid --extra-allowed-harnesses token: {tok}"
+      else if isForbiddenHarnessAlias tok then
+        .error s!"forbidden alias in --extra-allowed-harnesses: {tok}"
+      else
         let norm := tok.toLower
         if acc.contains norm then .ok acc else .ok (acc ++ [norm])
-      else
-        .error s!"invalid --extra-allowed-harnesses token: {tok}"
     ) []
 
 private def parseArgs

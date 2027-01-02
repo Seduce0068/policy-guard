@@ -60,7 +60,8 @@ inductive Decision where
   | deny
   deriving Repr, DecidableEq, Inhabited
 
-/-- Canonical harness identities aligned with `Seduce0068/workflows` `pr-harness-guard.yml`. -/
+/-- Canonical harness identities aligned with `Seduce0068/workflows` `pr-harness-guard.yml`,
+    plus optional caller-declared non-alias `extra` tokens via `--extra-allowed-harnesses`. -/
 inductive Harness where
   | dsh
   | agy
@@ -95,6 +96,14 @@ def parseHarness (s : String) : Option Harness :=
   | "bot" => some .bot
   | _ => none
 
+/-- Forbidden non-canonical harness aliases that must never be permitted via `--extra-allowed-harnesses`. -/
+def forbiddenHarnessAliases : List String :=
+  ["codex", "antigravity", "claude-code", "deepseek", "deepseek-harness", "gemini-task"]
+
+/-- Returns true if `s` (trimmed, lowercased) is a forbidden harness alias. -/
+def isForbiddenHarnessAlias (s : String) : Bool :=
+  forbiddenHarnessAliases.contains s.trimAscii.toString.toLower
+
 /-- Returns true if a caller-declared extra harness token starts with ASCII alphanumeric
     and contains only ASCII alphanumeric characters, `_`, or `-`. -/
 def isValidExtraHarnessToken (s : String) : Bool :=
@@ -111,7 +120,9 @@ def parseHarnessWithExtras (extras : List String) (s : String) : Option Harness 
   | some h => some h
   | none =>
     let norm := s.trimAscii.toString.toLower
-    if extras.contains norm then some (.extra norm) else none
+    if isForbiddenHarnessAlias norm then none
+    else if extras.contains norm then some (.extra norm)
+    else none
 
 /-- Deterministic Boolean facts collected from the repository and caller flags. -/
 structure Facts where

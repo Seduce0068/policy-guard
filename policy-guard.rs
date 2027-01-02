@@ -742,6 +742,20 @@ fn canonical_harness_name(name: &str) -> Option<&'static str> {
         .find(|candidate| normalized == *candidate)
 }
 
+const FORBIDDEN_HARNESS_ALIASES: &[&str] = &[
+    "codex",
+    "antigravity",
+    "claude-code",
+    "deepseek",
+    "deepseek-harness",
+    "gemini-task",
+];
+
+fn is_forbidden_harness_alias(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    FORBIDDEN_HARNESS_ALIASES.contains(&lower.as_str())
+}
+
 fn is_valid_harness_token(token: &str) -> bool {
     let bytes = token.as_bytes();
     let Some(&first) = bytes.first() else {
@@ -764,6 +778,11 @@ fn parse_extra_allowed_harnesses(raw: &str) -> Result<Vec<String>, String> {
         if !is_valid_harness_token(token) {
             return Err(format!(
                 "invalid --extra-allowed-harnesses token '{token}'; expected ASCII alphanumeric, '_', or '-'"
+            ));
+        }
+        if is_forbidden_harness_alias(token) {
+            return Err(format!(
+                "forbidden alias in --extra-allowed-harnesses: '{token}' (use canonical harness token)"
             ));
         }
         let normalized = token.to_ascii_lowercase();
@@ -1865,6 +1884,19 @@ mod tests {
         assert!(parse_extra_allowed_harnesses("copilot;rm").is_err());
         assert!(parse_extra_allowed_harnesses("-copilot").is_err());
         assert!(parse_extra_allowed_harnesses("_copilot").is_err());
+        for alias in [
+            "antigravity",
+            "claude-code",
+            "gemini-task",
+            "codex",
+            "deepseek",
+            "deepseek-harness",
+        ] {
+            assert!(
+                parse_extra_allowed_harnesses(alias).is_err(),
+                "forbidden alias must be rejected: {alias}"
+            );
+        }
         assert!(
             parse_args(
                 [
