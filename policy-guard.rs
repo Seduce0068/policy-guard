@@ -1264,7 +1264,6 @@ fn run() -> Result<i32, String> {
         notes_json
     );
 
-    let (audit_repo, audit_head_sha) = resolve_audit_repo_context(cfg.repo.as_deref());
     record_audit_event(
         &decision,
         is_allowed,
@@ -1272,8 +1271,7 @@ fn run() -> Result<i32, String> {
         &missing_facts,
         total_latency_ms,
         lean_latency_ms,
-        audit_repo.as_deref(),
-        audit_head_sha.as_deref(),
+        cfg.repo.as_deref(),
     );
 
     Ok(if is_allowed { 0 } else { 1 })
@@ -1328,20 +1326,68 @@ fn is_valid_git_sha(raw: &str) -> bool {
     (len == 40 || len == 64) && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn run_git_stdout_with_timeout(
+    repo: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        // INVARIANT: repository-local config must not start helper processes.
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = String::new();
+                child.stdout?.read_to_string(&mut buf).ok()?;
+                return Some(buf.trim().to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn resolve_audit_repo_context(repo: Option<&Path>) -> (Option<String>, Option<String>) {
     let Some(repo_path) = repo else {
         return (None, None);
     };
-    let repo_label = sanitize_repo_label(repo_path);
-    let head_sha = Command::new("git")
-        .arg("-C")
-        .arg(repo_path)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| is_valid_git_sha(s));
+    let timeout = std::time::Duration::from_secs(2);
+    let root = run_git_stdout_with_timeout(repo_path, &["rev-parse", "--show-toplevel"], timeout)
+        .map(PathBuf::from);
+    let target = root.as_deref().unwrap_or(repo_path);
+    let repo_label = sanitize_repo_label(target);
+    let head_sha = if root.is_some() {
+        run_git_stdout_with_timeout(target, &["rev-parse", "HEAD"], timeout)
+            .filter(|s| is_valid_git_sha(s))
+    } else {
+        None
+    };
     (repo_label, head_sha)
 }
 
@@ -1431,7 +1477,6 @@ fn append_audit_line(path: &Path, line: &str) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_audit_event(
     decision: &str,
     allowed: bool,
@@ -1439,8 +1484,7 @@ fn record_audit_event(
     missing_facts: &[String],
     latency_ms: f64,
     lean_latency_ms: f64,
-    repo_label: Option<&str>,
-    head_sha: Option<&str>,
+    repo: Option<&Path>,
 ) {
     let explicit = env::var("POLICY_GUARD_AUDIT_LOG").ok();
     let xdg = env::var("XDG_STATE_HOME").ok();
@@ -1450,6 +1494,7 @@ fn record_audit_event(
     else {
         return;
     };
+    let (repo_label, head_sha) = resolve_audit_repo_context(repo);
     let ts_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1462,8 +1507,8 @@ fn record_audit_event(
         missing_facts,
         latency_ms,
         lean_latency_ms,
-        repo_label,
-        head_sha,
+        repo_label.as_deref(),
+        head_sha.as_deref(),
     );
     append_audit_line(&path, &line);
 }
