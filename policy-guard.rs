@@ -43,6 +43,7 @@ struct CliConfig {
     executor_harness: Option<String>,
     pr_author_harness: Option<String>,
     contributor_harnesses: Vec<String>,
+    extra_allowed_harnesses: Vec<String>,
     review_covers_head: bool,
     creator_preflight_project: bool,
     masters_path_target: bool,
@@ -94,6 +95,7 @@ Options:
   --executor-harness <name>  Executing harness: dsh|agy|opencode|gemini|human|claude|bot
   --pr-author-harness <name> PR author harness (added to contributor set)
   --contributor-harness <name> Repeatable canonical contributor harness
+  --extra-allowed-harnesses <csv> Optional extra harness tokens (e.g. copilot)
   --review-covers-head     Assert review coverage matches current HEAD
   --creator-preflight-project  Assert target project has creator-preflight marker
   --masters-path-target    Assert protected masters/ path is targeted
@@ -106,6 +108,9 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut cfg = CliConfig::default();
+    let mut raw_executor: Option<String> = None;
+    let mut raw_pr_author: Option<String> = None;
+    let mut raw_contributors: Vec<String> = Vec::new();
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -157,34 +162,54 @@ where
             }
             "--recoverable" => cfg.recoverable = true,
             "--executor-harness" => {
-                if cfg.executor_harness.is_some() {
+                if raw_executor.is_some() {
                     return Err("duplicate --executor-harness flag".to_string());
                 }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --executor-harness".to_string())?;
-                cfg.executor_harness = Some(parse_canonical_harness(&val)?);
+                raw_executor = Some(val);
             }
             "--pr-author-harness" => {
-                if cfg.pr_author_harness.is_some() {
+                if raw_pr_author.is_some() {
                     return Err("duplicate --pr-author-harness flag".to_string());
                 }
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --pr-author-harness".to_string())?;
-                cfg.pr_author_harness = Some(parse_canonical_harness(&val)?);
+                raw_pr_author = Some(val);
             }
             "--contributor-harness" => {
                 let val = iter
                     .next()
                     .ok_or_else(|| "missing value for --contributor-harness".to_string())?;
-                cfg.contributor_harnesses.push(parse_canonical_harness(&val)?);
+                raw_contributors.push(val);
+            }
+            "--extra-allowed-harnesses" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --extra-allowed-harnesses".to_string())?;
+                for token in parse_extra_allowed_harnesses(&val)? {
+                    if !cfg.extra_allowed_harnesses.contains(&token) {
+                        cfg.extra_allowed_harnesses.push(token);
+                    }
+                }
             }
             "--review-covers-head" => cfg.review_covers_head = true,
             "--creator-preflight-project" => cfg.creator_preflight_project = true,
             "--masters-path-target" => cfg.masters_path_target = true,
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if let Some(val) = raw_executor {
+        cfg.executor_harness = Some(parse_harness_with_extras(&val, &cfg.extra_allowed_harnesses)?);
+    }
+    if let Some(val) = raw_pr_author {
+        cfg.pr_author_harness = Some(parse_harness_with_extras(&val, &cfg.extra_allowed_harnesses)?);
+    }
+    for val in raw_contributors {
+        cfg.contributor_harnesses
+            .push(parse_harness_with_extras(&val, &cfg.extra_allowed_harnesses)?);
     }
     Ok(cfg)
 }
@@ -675,15 +700,57 @@ fn canonical_harness_name(name: &str) -> Option<&'static str> {
         .find(|candidate| normalized == *candidate)
 }
 
+fn is_valid_harness_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn parse_extra_allowed_harnesses(raw: &str) -> Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if !is_valid_harness_token(token) {
+            return Err(format!(
+                "invalid --extra-allowed-harnesses token '{token}'; expected ASCII alphanumeric, '_', or '-'"
+            ));
+        }
+        let normalized = token.to_ascii_lowercase();
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_harness_with_extras(name: &str, extras: &[String]) -> Result<String, String> {
+    if let Some(canonical) = canonical_harness_name(name) {
+        return Ok(canonical.to_string());
+    }
+    let normalized = name.trim().to_ascii_lowercase();
+    if extras.iter().any(|candidate| candidate == &normalized) {
+        return Ok(normalized);
+    }
+    let mut allowed: Vec<&str> = CANONICAL_HARNESSES.to_vec();
+    for extra in extras {
+        if !allowed.contains(&extra.as_str()) {
+            allowed.push(extra.as_str());
+        }
+    }
+    Err(format!(
+        "unknown or non-canonical harness '{name}'; expected one of: {}",
+        allowed.join("|")
+    ))
+}
+
+#[cfg(test)]
 fn parse_canonical_harness(name: &str) -> Result<String, String> {
-    canonical_harness_name(name)
-        .map(str::to_string)
-        .ok_or_else(|| {
-            format!(
-                "unknown or non-canonical harness '{name}'; expected one of: {}",
-                CANONICAL_HARNESSES.join("|")
-            )
-        })
+    parse_harness_with_extras(name, &[])
 }
 
 fn effective_contributors(cfg: &CliConfig) -> Vec<String> {
@@ -1689,6 +1756,39 @@ mod tests {
             effective_contributors(&cfg),
             vec!["gemini".to_string(), "dsh".to_string(), "bot".to_string()]
         );
+    }
+
+    #[test]
+    fn extra_allowed_harnesses_work_regardless_of_flag_order_and_fail_closed() {
+        assert!(parse_args(
+            ["--action", "prApproveOrMerge", "--pr-author-harness", "copilot"].map(String::from)
+        )
+        .is_err());
+
+        let cfg = parse_args(
+            [
+                "--action",
+                "prApproveOrMerge",
+                "--pr-author-harness",
+                "copilot",
+                "--executor-harness",
+                "dsh",
+                "--extra-allowed-harnesses",
+                "copilot, Custom_Agent",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cfg.pr_author_harness.as_deref(), Some("copilot"));
+        assert_eq!(cfg.executor_harness.as_deref(), Some("dsh"));
+        assert_eq!(
+            cfg.extra_allowed_harnesses,
+            vec!["copilot".to_string(), "custom_agent".to_string()]
+        );
+
+        assert!(parse_extra_allowed_harnesses("bad token").is_err());
+        assert!(parse_extra_allowed_harnesses("copilot,").is_err());
+        assert!(parse_extra_allowed_harnesses("copilot;rm").is_err());
     }
 
     #[test]
