@@ -69,6 +69,7 @@ inductive Harness where
   | human
   | claude
   | bot
+  | extra (name : String)
   deriving Repr, DecidableEq, Inhabited
 
 /-- Canonical CLI token for each harness. -/
@@ -80,6 +81,7 @@ def harnessName : Harness → String
   | .human => "human"
   | .claude => "claude"
   | .bot => "bot"
+  | .extra name => name
 
 /-- Parses canonical harness tokens (trimmed, case-insensitive, fail-closed on aliases/unknowns). -/
 def parseHarness (s : String) : Option Harness :=
@@ -92,6 +94,24 @@ def parseHarness (s : String) : Option Harness :=
   | "claude" => some .claude
   | "bot" => some .bot
   | _ => none
+
+/-- Returns true if a caller-declared extra harness token starts with ASCII alphanumeric
+    and contains only ASCII alphanumeric characters, `_`, or `-`. -/
+def isValidExtraHarnessToken (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | first :: rest =>
+    let isAlnum (c : Char) : Bool := c.isAlphanum && c.toNat < 128
+    let isTokenChar (c : Char) : Bool := isAlnum c || c == '_' || c == '-'
+    isAlnum first && rest.all isTokenChar
+
+/-- Parses canonical harness tokens plus caller-declared extra tokens (fail-closed otherwise). -/
+def parseHarnessWithExtras (extras : List String) (s : String) : Option Harness :=
+  match parseHarness s with
+  | some h => some h
+  | none =>
+    let norm := s.trimAscii.toString.toLower
+    if extras.contains norm then some (.extra norm) else none
 
 /-- Deterministic Boolean facts collected from the repository and caller flags. -/
 structure Facts where
