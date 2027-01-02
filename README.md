@@ -13,14 +13,26 @@ because they prevent accidental secret pushes, destructive deletes outside
 `/tmp`, force pushes/history rewrites, and unintended external publishes without
 relying on prompts alone.
 
-**Current status**: Unconditional beginner recommendation is **pending** the
-`starter` profile and prebuilt release binaries. Today, setup builds from source
-and enforces the full `strict` hook checks below.
+**Current status**: Unconditional beginner recommendation is **pending**
+prebuilt release binaries (PR 3). Local `.githooks` now support an opt-in
+`POLICY_GUARD_PROFILE=starter` mode while keeping `strict` as the default.
 
 | Level | Target Audience | Scope | Status |
 | --- | --- | --- | --- |
-| **Starter** | Beginners / single-agent local setups | Secret scan (`betterleaks`), non-`/tmp` destructive delete, `forcePush`/`historyRewrite`, `externalPublish`; optional `pii-patterns.txt` and opt-in multi-harness checks | Planned (PR 2 & PR 3) |
-| **Strict** | Public repos / multi-harness teams | Full Lean 4 verifier + `policy-guard` + `agy-policy-hook` + fail-closed `.githooks` (`noreply`, generic & local PII, `betterleaks`, `prApproveOrMerge` SoD) | Available now |
+| **Starter** | Beginners / single-agent local setups | Secret scan (`betterleaks`) and generic PII stay fail-closed; missing `pii-patterns.txt` skips with warning and non-`noreply` email warns | Available via `POLICY_GUARD_PROFILE=starter` |
+| **Strict** | Public repos / multi-harness teams | Full Lean 4 verifier + `policy-guard` + `agy-policy-hook` + fail-closed `.githooks` (`noreply`, generic & local PII, `betterleaks`, `prApproveOrMerge` SoD) | Default (`strict`) |
+
+### Using the Starter Profile (`.githooks`)
+
+```bash
+# One-off commit/push with beginner-friendly warnings
+POLICY_GUARD_PROFILE=starter git commit -m "init"
+POLICY_GUARD_PROFILE=starter git push
+```
+
+- `betterleaks` secret scanning and generic PII checks (`/home/...`, `/Users/...`, `.ts.net`) remain fail-closed in both profiles.
+- Unknown `POLICY_GUARD_PROFILE` values fail closed (exit `1`).
+- If `$HOME/.config/git-hygiene/pii-patterns.txt` exists, it is still enforced even in `starter` mode.
 
 ### Prerequisites (Current Strict Setup)
 
@@ -30,8 +42,8 @@ and enforces the full `strict` hook checks below.
 | Rust (`1.85+`) & `rust-script` | `policy-guard.rs`, `agy-policy-hook.rs`, tests | `rustc --version` / `rust-script --version` |
 | `betterleaks` | Secret scanning in hooks & wrapper | `command -v betterleaks` (or via `mise`) |
 | `gh` CLI | `prApproveOrMerge` metadata resolution | `gh auth status` |
-| Local PII patterns file | `.githooks/pre-commit` & `pre-push` | `mkdir -p "$HOME/.config/git-hygiene" && touch "$HOME/.config/git-hygiene/pii-patterns.txt"` |
-| Git `noreply` email | `.githooks/pre-commit` & `pre-push` | `git config user.email "<id>+<username>@users.noreply.github.com"` |
+| Local PII patterns file | `.githooks/pre-commit` & `pre-push` (`strict`) | `mkdir -p "$HOME/.config/git-hygiene" && touch "$HOME/.config/git-hygiene/pii-patterns.txt"` |
+| Git `noreply` email | `.githooks/pre-commit` & `pre-push` (`strict`) | `git config user.email "<id>+<username>@users.noreply.github.com"` |
 
 ### UX Principle: `deny` vs. `force_ask`
 
