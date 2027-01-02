@@ -97,12 +97,21 @@ def parseHarness (s : String) : Option Harness :=
   | _ => none
 
 /-- Forbidden non-canonical harness aliases that must never be permitted via `--extra-allowed-harnesses`. -/
-def forbiddenHarnessAliases : List String :=
-  ["codex", "antigravity", "claude-code", "deepseek", "deepseek-harness", "gemini-task"]
+def forbiddenHarnessAliasKeys : List String :=
+  [ "codex", "antigravity", "antigravitycli", "claudecode", "deepseek"
+  , "deepseekharness", "geminitask", "opencode", "dsh", "agy"
+  , "gemini", "human", "claude", "bot" ]
 
-/-- Returns true if `s` (trimmed, lowercased) is a forbidden harness alias. -/
+/-- Normalizes a harness token by trimming, lowercasing, and stripping `-`/`_` separators. -/
+def normalizeHarnessKey (s : String) : String :=
+  String.ofList (s.trimAscii.toString.toLower.toList.filter (fun c => c != '-' && c != '_'))
+
+/-- Returns true if `s` is not an exact canonical token and collides with any canonical name
+    or known forbidden alias after stripping `-`/`_` separators. -/
 def isForbiddenHarnessAlias (s : String) : Bool :=
-  forbiddenHarnessAliases.contains s.trimAscii.toString.toLower
+  match parseHarness s with
+  | some _ => false
+  | none => forbiddenHarnessAliasKeys.contains (normalizeHarnessKey s)
 
 /-- Returns true if a caller-declared extra harness token starts with ASCII alphanumeric
     and contains only ASCII alphanumeric characters, `_`, or `-`. -/

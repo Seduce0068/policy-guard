@@ -742,18 +742,38 @@ fn canonical_harness_name(name: &str) -> Option<&'static str> {
         .find(|candidate| normalized == *candidate)
 }
 
-const FORBIDDEN_HARNESS_ALIASES: &[&str] = &[
+const FORBIDDEN_HARNESS_ALIAS_KEYS: &[&str] = &[
     "codex",
     "antigravity",
-    "claude-code",
+    "antigravitycli",
+    "claudecode",
     "deepseek",
-    "deepseek-harness",
-    "gemini-task",
+    "deepseekharness",
+    "geminitask",
+    "opencode",
+    "dsh",
+    "agy",
+    "gemini",
+    "human",
+    "claude",
+    "bot",
 ];
 
+fn normalize_harness_key(token: &str) -> String {
+    token
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|&c| c != '-' && c != '_')
+        .collect()
+}
+
 fn is_forbidden_harness_alias(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    FORBIDDEN_HARNESS_ALIASES.contains(&lower.as_str())
+    if canonical_harness_name(token).is_some() {
+        return false;
+    }
+    let key = normalize_harness_key(token);
+    FORBIDDEN_HARNESS_ALIAS_KEYS.contains(&key.as_str())
 }
 
 fn is_valid_harness_token(token: &str) -> bool {
@@ -798,7 +818,9 @@ fn parse_harness_with_extras(name: &str, extras: &[String]) -> Result<String, St
         return Ok(canonical.to_string());
     }
     let normalized = name.trim().to_ascii_lowercase();
-    if extras.iter().any(|candidate| candidate == &normalized) {
+    if !is_forbidden_harness_alias(&normalized)
+        && extras.iter().any(|candidate| candidate == &normalized)
+    {
         return Ok(normalized);
     }
     let mut allowed: Vec<&str> = CANONICAL_HARNESSES.to_vec();
@@ -1891,6 +1913,13 @@ mod tests {
             "codex",
             "deepseek",
             "deepseek-harness",
+            "antigravity-cli",
+            "open-code",
+            "open_code",
+            "claude_code",
+            "gemini_task",
+            "deepseek_harness",
+            "d-s-h",
         ] {
             assert!(
                 parse_extra_allowed_harnesses(alias).is_err(),

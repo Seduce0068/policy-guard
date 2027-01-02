@@ -52,8 +52,9 @@ verified Lean 4 decision kernel with Rust runtime enforcement wrappers.
 Duplicate `--action` flags and unknown flags are rejected with a non-zero exit code.
 Harness names use the canonical `dsh|agy|opencode|gemini|human|claude|bot` allowlist
 from `pr-harness-guard.yml` (optionally extended via `--extra-allowed-harnesses`).
-Forbidden aliases (`codex`, `antigravity`, `claude-code`, `deepseek`, `deepseek-harness`, `gemini-task`)
-and unknown names are always rejected fail-closed in both the Rust wrapper and Lean core.
+Forbidden aliases (including separator variants like `open-code`, `claude_code`, `gemini_task`,
+`antigravity-cli`, `deepseek_harness`, and any non-exact collision with a canonical name) and
+undeclared unknown names are always rejected fail-closed in both the Rust wrapper and Lean core.
 `prApproveOrMerge` hard-denies a non-human executor that appears in the contributor
 set, and requires post-fix `testsPassed` and `reviewCoversHead` evidence. Human
 execution is the explicit break-glass exception for contributor exclusion.
